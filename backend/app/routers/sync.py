@@ -126,6 +126,7 @@ class ProductData(BaseModel):
     campaign_id: Optional[str] = Field(None, description="Campaign ID this product belongs to")
     campaign_name: Optional[str] = Field(None, description="Campaign name this product belongs to")
     ad_group_id: Optional[str] = Field(None, description="Ad Group ID this product belongs to")
+    max_cpc: Optional[float] = Field(None, ge=0, description="Current max CPC bid (USD) of the product's listing group")
     metrics: List[MetricData] = Field(default_factory=list, description="List of metric data points")
 
 
@@ -163,6 +164,7 @@ async def push_product_data(
                     "campaign_id": product.campaign_id,
                     "campaign_name": product.campaign_name,
                     "ad_group_id": product.ad_group_id,
+                    "max_cpc": product.max_cpc,
                     "metrics": [
                         {
                             "date": str(metric.date),

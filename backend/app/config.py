@@ -31,6 +31,17 @@ class Settings(BaseSettings):
     # Security - Optional API key for sync endpoint
     sync_api_key: Optional[str] = None
 
+    # MCP connector for Claude (served at /api/mcp/<token>/mcp). Unset = disabled.
+    mcp_connector_token: Optional[str] = None
+    mcp_allowed_hosts: str = "marketing.brianborncamp.com,localhost:*,127.0.0.1:*"
+    mcp_allowed_origins: str = "https://claude.ai,https://claude.com,https://marketing.brianborncamp.com,http://localhost:*"
+
+    # Guardrails for max CPC changes queued through the connector (USD)
+    bid_min: float = 0.05
+    bid_max: float = 2.00
+    bid_max_change_pct: float = 50.0
+    bid_max_batch: int = 50
+
     # Background Tasks
     shopify_sync_interval_minutes: int = 10  # How often to sync Shopify data (default: 10 minutes)
 

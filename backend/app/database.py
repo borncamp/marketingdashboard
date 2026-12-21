@@ -264,6 +264,37 @@ def init_database():
             cursor.execute("ALTER TABLE shopping_products ADD COLUMN ad_group_id TEXT")
             print("✓ Migration: Added ad_group_id column to shopping_products table")
 
+        # Migration: current max CPC bid per product, as reported by the Google Ads script
+        for column, col_type in (("max_cpc", "REAL"), ("max_cpc_updated_at", "TIMESTAMP")):
+            try:
+                cursor.execute(f"SELECT {column} FROM shopping_products LIMIT 1")
+            except sqlite3.OperationalError:
+                cursor.execute(f"ALTER TABLE shopping_products ADD COLUMN {column} {col_type}")
+                print(f"✓ Migration: Added {column} column to shopping_products table")
+
+        # Queue + audit log of max CPC changes, applied by the Google Ads script
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS bid_changes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                campaign_id TEXT NOT NULL,
+                ad_group_id TEXT NOT NULL,
+                product_id TEXT NOT NULL,
+                old_max_cpc REAL,
+                new_max_cpc REAL NOT NULL,
+                reason TEXT,
+                source TEXT NOT NULL DEFAULT 'claude',
+                reverts_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'pending',
+                error TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                applied_at TIMESTAMP
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_bid_changes_status
+            ON bid_changes(status, created_at)
+        """)
+
         # Migration: Convert average_cpc to cpc with proper unit and value conversion
         # This migration should only run once, so we check if any old average_cpc records exist
 
@@ -1412,22 +1443,50 @@ class ProductDatabase:
     """Database operations for Shopping product data."""
 
     @staticmethod
-    def upsert_product(product_id: str, product_title: str, campaign_id: str, campaign_name: str = None, ad_group_id: str = None):
-        """Insert or update a product-campaign combination."""
+    def upsert_product(product_id: str, product_title: str, campaign_id: str, campaign_name: str = None,
+                       ad_group_id: str = None, max_cpc: Optional[float] = None):
+        """Insert or update a product-campaign combination.
+
+        max_cpc is only overwritten when the script reports one, so a push
+        without bids keeps the last known value.
+        """
         if not campaign_id:
             raise ValueError("campaign_id is required")
 
         with get_db_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO shopping_products (product_id, product_title, campaign_id, campaign_name, ad_group_id, updated_at)
-                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                INSERT INTO shopping_products (product_id, product_title, campaign_id, campaign_name, ad_group_id,
+                                               max_cpc, max_cpc_updated_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END, CURRENT_TIMESTAMP)
                 ON CONFLICT(product_id, campaign_id) DO UPDATE SET
                     product_title = excluded.product_title,
                     campaign_name = excluded.campaign_name,
                     ad_group_id = excluded.ad_group_id,
+                    max_cpc = COALESCE(excluded.max_cpc, shopping_products.max_cpc),
+                    max_cpc_updated_at = COALESCE(excluded.max_cpc_updated_at, shopping_products.max_cpc_updated_at),
                     updated_at = CURRENT_TIMESTAMP
-            """, (product_id, product_title, campaign_id, campaign_name, ad_group_id))
+            """, (product_id, product_title, campaign_id, campaign_name, ad_group_id, max_cpc, max_cpc))
+
+    @staticmethod
+    def get_product(product_id: str, campaign_id: str) -> Optional[dict]:
+        """Get one product-campaign row, or None."""
+        with get_db_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM shopping_products WHERE product_id = ? AND campaign_id = ?",
+                (product_id, campaign_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def set_max_cpc(product_id: str, campaign_id: str, max_cpc: float):
+        """Record a bid the script has just applied."""
+        with get_db_connection() as conn:
+            conn.execute("""
+                UPDATE shopping_products
+                SET max_cpc = ?, max_cpc_updated_at = CURRENT_TIMESTAMP
+                WHERE product_id = ? AND campaign_id = ?
+            """, (max_cpc, product_id, campaign_id))
 
     @staticmethod
     def upsert_product_metric(product_id: str, campaign_id: str, date_value: str, metric_name: str, value: float, unit: str):
@@ -1455,6 +1514,8 @@ class ProductDatabase:
                     p.campaign_id,
                     p.campaign_name,
                     p.ad_group_id,
+                    p.max_cpc,
+                    p.max_cpc_updated_at,
                     p.updated_at
                 FROM shopping_products p
                 ORDER BY p.product_title
@@ -1554,9 +1615,10 @@ class ProductDatabase:
                 campaign_id = product.get('campaign_id')
                 campaign_name = product.get('campaign_name')
                 ad_group_id = product.get('ad_group_id')
+                max_cpc = product.get('max_cpc')
 
                 # Upsert product
-                ProductDatabase.upsert_product(product_id, product_title, campaign_id, campaign_name, ad_group_id)
+                ProductDatabase.upsert_product(product_id, product_title, campaign_id, campaign_name, ad_group_id, max_cpc)
                 products_processed += 1
 
                 # Upsert metrics
@@ -1587,6 +1649,85 @@ class ProductDatabase:
             "products_processed": products_processed,
             "metrics_processed": metrics_processed
         }
+
+
+class BidChangeDatabase:
+    """Queue and audit log of max CPC changes applied by the Google Ads script."""
+
+    FINAL_STATUSES = ("applied", "failed", "conflict")
+
+    @staticmethod
+    def create(campaign_id: str, ad_group_id: str, product_id: str, old_max_cpc: Optional[float],
+               new_max_cpc: float, reason: Optional[str], source: str = "claude",
+               reverts_id: Optional[int] = None) -> dict:
+        """Queue a change. Any older pending change for the same product is cancelled."""
+        with get_db_connection() as conn:
+            conn.execute("""
+                UPDATE bid_changes
+                SET status = 'cancelled', error = 'Superseded by a newer change'
+                WHERE product_id = ? AND campaign_id = ? AND status = 'pending'
+            """, (product_id, campaign_id))
+            cursor = conn.execute("""
+                INSERT INTO bid_changes (campaign_id, ad_group_id, product_id, old_max_cpc, new_max_cpc,
+                                         reason, source, reverts_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (campaign_id, ad_group_id, product_id, old_max_cpc, new_max_cpc, reason, source, reverts_id))
+            row = conn.execute("SELECT * FROM bid_changes WHERE id = ?", (cursor.lastrowid,)).fetchone()
+            return dict(row)
+
+    @staticmethod
+    def get(change_id: int) -> Optional[dict]:
+        with get_db_connection() as conn:
+            row = conn.execute("SELECT * FROM bid_changes WHERE id = ?", (change_id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def list(status: Optional[str] = None, limit: int = 50) -> List[dict]:
+        with get_db_connection() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM bid_changes WHERE status = ? ORDER BY id DESC LIMIT ?", (status, limit)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM bid_changes ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def pending() -> List[dict]:
+        with get_db_connection() as conn:
+            rows = conn.execute("SELECT * FROM bid_changes WHERE status = 'pending' ORDER BY id").fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def cancel(change_id: int) -> bool:
+        """Cancel a pending change. Returns False if it is not pending."""
+        with get_db_connection() as conn:
+            cursor = conn.execute(
+                "UPDATE bid_changes SET status = 'cancelled' WHERE id = ? AND status = 'pending'", (change_id,)
+            )
+            return cursor.rowcount == 1
+
+    @staticmethod
+    def record_result(change_id: int, status: str, applied_max_cpc: Optional[float] = None,
+                      error: Optional[str] = None) -> Optional[dict]:
+        """Record the script's outcome for a pending change. Ignores changes that are no longer pending."""
+        if status not in BidChangeDatabase.FINAL_STATUSES:
+            raise ValueError(f"Invalid status: {status}")
+        with get_db_connection() as conn:
+            row = conn.execute("SELECT * FROM bid_changes WHERE id = ?", (change_id,)).fetchone()
+            if not row or row["status"] != "pending":
+                return None
+            conn.execute("""
+                UPDATE bid_changes
+                SET status = ?, error = ?, applied_at = CASE WHEN ? = 'applied' THEN CURRENT_TIMESTAMP END
+                WHERE id = ?
+            """, (status, error, status, change_id))
+        if status == "applied":
+            ProductDatabase.set_max_cpc(
+                row["product_id"], row["campaign_id"],
+                applied_max_cpc if applied_max_cpc is not None else row["new_max_cpc"],
+            )
+        return BidChangeDatabase.get(change_id)
 
 
 # Initialize database on module import

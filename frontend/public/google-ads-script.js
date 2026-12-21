@@ -1,6 +1,25 @@
 /**
  * Google Ads Script to export campaign data to Marketing Tracker API
  *
+ * ⚠️  IMPORTANT: DO NOT MODIFY THIS SCRIPT MANUALLY ⚠️
+ *
+ * This script is FULLY CONFIG-DRIVEN. All settings (metrics to fetch, date ranges,
+ * filters, parsing rules) are controlled by the API endpoint /api/script-config.
+ *
+ * To add new metrics or change behavior:
+ * 1. Update backend/app/routers/script_config.py
+ * 2. Add metric to the "metrics" array
+ * 3. If it needs special parsing (micros conversion, renaming, etc.), add it to "metric_metadata"
+ * 4. The script will automatically handle it at runtime - NO SCRIPT CHANGES NEEDED
+ *
+ * Example - Adding a new metric with custom parsing:
+ * In script_config.py, add to metric_metadata:
+ * "new_metric_name": {
+ *   "conversion": "micros_to_usd",  // or "percentage" or omit for raw value
+ *   "display_name": "custom_name",  // how to store it in the database
+ *   "unit": "USD"  // or "%" or "count"
+ * }
+ *
  * SETUP INSTRUCTIONS:
  * 1. Go to your Google Ads account: https://ads.google.com
  * 2. Click Tools & Settings → Bulk Actions → Scripts
@@ -15,8 +34,8 @@
  * so you can change settings without updating the script.
  *
  * This script will:
- * - Fetch all active campaigns
- * - Get metrics for the last 30 days
+ * - Fetch all active campaigns and shopping products
+ * - Get metrics for the configured date range
  * - Push data to your API endpoint
  * - No Google Ads API developer token needed!
  */
@@ -26,7 +45,7 @@
 const API_BASE_URL = 'https://marketing.brianborncamp.com';
 
 // Optional: Set an API key for basic authentication
-const API_KEY = '';  // Leave empty if not using authentication
+const API_KEY = '';  // REQUIRED: paste SYNC_API_KEY from the server's .env
 
 // ====================================
 // Runtime config (fetched from server)
@@ -90,6 +109,14 @@ function main() {
   try {
     // Fetch configuration from server
     fetchConfig();
+
+    // Apply max CPC changes queued from Claude before pulling fresh data,
+    // so this run's product push already reports the new bids.
+    try {
+      applyBidChanges();
+    } catch (bidError) {
+      Logger.log('✗ Bid changes skipped - ' + bidError.message);
+    }
 
     // Fetch campaign data
     const campaignData = fetchCampaignData();
@@ -240,9 +267,22 @@ function fetchCampaignData() {
 /**
  * Parse metrics from a row and add to metrics array
  * Dynamically handles metrics based on CONFIG.metrics
+ *
+ * ⚠️  DO NOT ADD HARDCODED METRIC HANDLERS HERE ⚠️
+ *
+ * This function is designed to be config-driven:
+ * 1. First checks CONFIG.metric_metadata for custom parsing rules
+ * 2. Falls back to pattern-based handlers for backwards compatibility
+ * 3. Uses sensible defaults for unknown metrics
+ *
+ * To handle a new metric properly:
+ * - Add it to backend/app/routers/script_config.py in the metric_metadata object
+ * - The function will automatically apply the conversion/naming from config
+ * - NO CHANGES TO THIS FUNCTION ARE NEEDED
  */
 function parseAndAddMetrics(row, date, metricsArray) {
   const metricsConfig = CONFIG.metrics || ['cost_micros', 'clicks', 'impressions', 'ctr', 'conversions'];
+  const metricMetadata = CONFIG.metric_metadata || {};
 
   metricsConfig.forEach(function(metricName) {
     const fieldName = 'metrics.' + metricName;
@@ -255,7 +295,24 @@ function parseAndAddMetrics(row, date, metricsArray) {
     // Parse value and determine name/unit
     let value, name, unit;
 
-    if (metricName === 'cost_micros') {
+    // Check if there's metadata for this metric
+    if (metricMetadata[metricName]) {
+      const metadata = metricMetadata[metricName];
+
+      // Apply conversion based on metadata
+      if (metadata.conversion === 'micros_to_usd') {
+        value = parseInt(rawValue) / 1000000;
+      } else if (metadata.conversion === 'percentage') {
+        value = parseFloat(rawValue) * 100;
+      } else {
+        value = parseFloat(rawValue) || parseInt(rawValue) || 0;
+      }
+
+      name = metadata.display_name || metricName;
+      unit = metadata.unit || 'count';
+    }
+    // Hardcoded handlers for backwards compatibility
+    else if (metricName === 'cost_micros') {
       value = parseInt(rawValue) / 1000000;
       name = 'spend';
       unit = 'USD';
@@ -267,7 +324,9 @@ function parseAndAddMetrics(row, date, metricsArray) {
       value = parseFloat(rawValue);
       name = 'conversion_value';
       unit = 'USD';
-    } else if (metricName.includes('micros')) {
+    }
+    // Pattern-based handlers
+    else if (metricName.includes('micros')) {
       value = parseInt(rawValue) / 1000000;
       name = metricName.replace('_micros', '');
       unit = 'USD';
@@ -310,7 +369,9 @@ function fetchShoppingProductData() {
       campaign.id,
       ad_group.id,
       ad_group_criterion.listing_group.case_value.product_item_id.value,
-      ad_group_criterion.status
+      ad_group_criterion.status,
+      ad_group_criterion.cpc_bid_micros,
+      ad_group_criterion.effective_cpc_bid_micros
     FROM ad_group_criterion
     WHERE campaign.status = 'ENABLED'
       AND ad_group.status = 'ENABLED'
@@ -337,7 +398,8 @@ function fetchShoppingProductData() {
         const key = campaignId + '|' + productItemId;
         enabledProducts[key] = {
           enabled: true,
-          adGroupId: adGroupId
+          adGroupId: adGroupId,
+          maxCpc: microsToUsd(row['ad_group_criterion.effective_cpc_bid_micros'] || row['ad_group_criterion.cpc_bid_micros'])
         };
       } else {
         nullCount++;
@@ -406,6 +468,7 @@ function fetchShoppingProductData() {
         campaign_id: campaignId,
         campaign_name: campaignName,
         ad_group_id: adGroupId,
+        max_cpc: enabledProducts[productCampaignKey] ? enabledProducts[productCampaignKey].maxCpc : null,
         metrics: []
       };
     }
@@ -462,6 +525,7 @@ function fetchShoppingProductData() {
             campaign_id: campaignId,
             campaign_name: campaignName,
             ad_group_id: adGroupId,
+            max_cpc: enabledProducts[productCampaignKey] ? enabledProducts[productCampaignKey].maxCpc : null,
             metrics: []
           };
         }
@@ -603,6 +667,134 @@ function pushProductDataToAPI(data) {
  * Test function to preview data without pushing to API
  * Run this from "Preview" to see what data would be sent
  */
+// ========== MAX CPC CHANGES ==========
+
+function microsToUsd(micros) {
+  if (micros === null || micros === undefined || micros === '') return null;
+  const n = parseInt(micros, 10);
+  return isNaN(n) || n <= 0 ? null : n / 1000000;
+}
+
+function apiRequest(method, path, body) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (API_KEY && API_KEY.length > 0) {
+    headers['X-API-Key'] = API_KEY;
+  }
+  const options = { method: method, headers: headers, muteHttpExceptions: true };
+  if (body !== undefined) {
+    options.payload = JSON.stringify(body);
+  }
+  const response = UrlFetchApp.fetch(API_BASE_URL + path, options);
+  const code = response.getResponseCode();
+  if (code !== 200) {
+    throw new Error(method.toUpperCase() + ' ' + path + ' returned ' + code + ': ' + response.getContentText());
+  }
+  return JSON.parse(response.getContentText());
+}
+
+/**
+ * Fetch max CPC changes queued on the server (via the Claude connector),
+ * apply them to product groups, and report the results back.
+ *
+ * Safety:
+ * - Re-checks the server's bid limits before writing.
+ * - Skips (status "conflict") any product whose live bid no longer matches the
+ *   bid the change was based on, e.g. because it was edited in the Google Ads UI.
+ * - In Preview mode nothing is written or reported.
+ */
+function applyBidChanges() {
+  const pending = apiRequest('get', '/api/bid-changes/pending');
+  const changes = pending.changes || [];
+  const limits = pending.limits || {};
+  if (changes.length === 0) {
+    Logger.log('No queued bid changes.');
+    return;
+  }
+
+  const isPreview = AdsApp.getExecutionInfo().isPreview();
+  Logger.log('Applying ' + changes.length + ' queued bid change(s)' + (isPreview ? ' [PREVIEW - no writes]' : ''));
+
+  const byAdGroup = {};
+  changes.forEach(function (c) {
+    (byAdGroup[c.ad_group_id] = byAdGroup[c.ad_group_id] || []).push(c);
+  });
+
+  const results = [];
+  const handled = {};
+
+  function report(change, status, appliedMaxCpc, error) {
+    handled[change.id] = true;
+    results.push({ id: change.id, status: status, applied_max_cpc: appliedMaxCpc, error: error || null });
+    Logger.log('  #' + change.id + ' ' + change.product_id + ': ' + status +
+      (appliedMaxCpc !== null && appliedMaxCpc !== undefined ? ' $' + appliedMaxCpc.toFixed(2) : '') +
+      (error ? ' - ' + error : ''));
+  }
+
+  function limitError(change) {
+    const bid = change.new_max_cpc;
+    if (typeof bid !== 'number' || isNaN(bid)) return 'invalid bid';
+    if (limits.min_bid !== undefined && bid < limits.min_bid) return 'below min bid';
+    if (limits.max_bid !== undefined && bid > limits.max_bid) return 'above max bid';
+    if (limits.max_change_pct !== undefined && change.old_max_cpc > 0) {
+      const pct = Math.abs(bid - change.old_max_cpc) / change.old_max_cpc * 100;
+      if (pct > limits.max_change_pct + 1e-9) return 'change exceeds ' + limits.max_change_pct + '%';
+    }
+    return null;
+  }
+
+  Object.keys(byAdGroup).forEach(function (adGroupId) {
+    const wanted = {};
+    byAdGroup[adGroupId].forEach(function (c) {
+      wanted[String(c.product_id).toLowerCase()] = c;
+    });
+
+    const adGroups = AdsApp.shoppingAdGroups().withIds([Number(adGroupId)]).get();
+    if (!adGroups.hasNext()) {
+      byAdGroup[adGroupId].forEach(function (c) { report(c, 'failed', null, 'ad group not found'); });
+      return;
+    }
+
+    const productGroups = adGroups.next().productGroups().get();
+    while (productGroups.hasNext()) {
+      const pg = productGroups.next();
+      if (pg.isExcluded() || pg.isOtherCase()) continue;
+      if (String(pg.getDimension()).toUpperCase() !== 'ITEM_ID') continue;
+
+      const change = wanted[String(pg.getValue()).toLowerCase()];
+      if (!change || handled[change.id]) continue;
+
+      const err = limitError(change);
+      if (err) {
+        report(change, 'failed', null, err);
+        continue;
+      }
+
+      const live = pg.getMaxCpc();
+      if (change.old_max_cpc !== null && Math.abs(live - change.old_max_cpc) > 0.011) {
+        report(change, 'conflict', live, 'live bid $' + live.toFixed(2) + ' != expected $' + change.old_max_cpc.toFixed(2));
+        continue;
+      }
+
+      if (!isPreview) {
+        pg.setMaxCpc(change.new_max_cpc);
+      }
+      report(change, 'applied', change.new_max_cpc);
+    }
+
+    byAdGroup[adGroupId].forEach(function (c) {
+      if (!handled[c.id]) report(c, 'failed', null, 'product group not found in ad group');
+    });
+  });
+
+  if (isPreview) {
+    Logger.log('Preview mode: results not sent to the server.');
+    return;
+  }
+  const res = apiRequest('post', '/api/bid-changes/results', { results: results });
+  Logger.log('✓ Reported ' + res.recorded + ' bid change result(s)');
+}
+
+
 function testPreview() {
   Logger.log('========================================');
   Logger.log('TEST PREVIEW MODE');

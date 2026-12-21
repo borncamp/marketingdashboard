@@ -11,6 +11,8 @@ from app.routers.shipping import router as shipping_router
 from app.routers.products import router as products_router
 from app.routers.meta import router as meta_router
 from app.routers.meta_bulk_generator import router as meta_bulk_generator_router
+from app.routers.bid_changes import router as bid_changes_router
+from app.mcp_server import mcp_gate, MCPGateMiddleware
 from app.background_tasks import shopify_sync_task, meta_sync_task, shipping_calculation_task
 
 
@@ -22,7 +24,8 @@ async def lifespan(app: FastAPI):
     shopify_sync_task.start()
     meta_sync_task.start()
     shipping_calculation_task.start()
-    yield
+    async with mcp_gate.lifespan():
+        yield
     # Shutdown: Stop background tasks
     await shopify_sync_task.stop()
     await meta_sync_task.stop()
@@ -35,6 +38,9 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+# MCP connector for Claude at /api/mcp/<token>/mcp (404 unless MCP_CONNECTOR_TOKEN is set)
+app.add_middleware(MCPGateMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -57,6 +63,7 @@ app.include_router(products_router)
 app.include_router(meta_router)
 app.include_router(meta_bulk_generator_router)
 app.include_router(shipping_router)
+app.include_router(bid_changes_router)
 
 
 @app.get("/")
