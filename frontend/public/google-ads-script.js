@@ -735,7 +735,7 @@ function applyBidChanges() {
     if (typeof bid !== 'number' || isNaN(bid)) return 'invalid bid';
     if (limits.min_bid !== undefined && bid < limits.min_bid) return 'below min bid';
     if (limits.max_bid !== undefined && bid > limits.max_bid) return 'above max bid';
-    if (limits.max_change_pct !== undefined && change.old_max_cpc > 0) {
+    if (limits.max_change_pct !== undefined && limits.max_change_pct !== null && change.old_max_cpc > 0) {
       const pct = Math.abs(bid - change.old_max_cpc) / change.old_max_cpc * 100;
       if (pct > limits.max_change_pct + 1e-9) return 'change exceeds ' + limits.max_change_pct + '%';
     }

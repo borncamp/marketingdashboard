@@ -39,14 +39,23 @@ class TestValidation:
     @pytest.mark.parametrize("bid,fragment", [
         (0.01, "minimum"),
         (2.50, "maximum"),
-        (0.80, "exceeds"),     # +60%
-        (0.20, "exceeds"),     # -60%
         (0.50, "Already"),
     ])
     def test_rejections(self, product, bid, fragment):
         result = queue_one(bid)
         assert result["accepted"] == []
         assert fragment in result["rejected"][0]["error"]
+
+    def test_no_percent_cap_by_default(self, product):
+        assert "max_change_pct" not in bidding.limits()
+        assert queue_one(1.50)["rejected"] == []   # +200%
+        assert queue_one(0.06)["rejected"] == []   # -88%
+
+    @pytest.mark.parametrize("bid", [0.80, 0.20])  # +60%, -60%
+    def test_percent_cap_when_configured(self, product, monkeypatch, bid):
+        monkeypatch.setattr(settings, "bid_max_change_pct", 50.0)
+        assert bidding.limits()["max_change_pct"] == 50.0
+        assert "exceeds" in queue_one(bid)["rejected"][0]["error"]
 
     def test_accepts_within_limits(self, product):
         result = queue_one(0.70)  # +40%
@@ -60,9 +69,21 @@ class TestValidation:
     def test_unknown_product(self, product):
         assert "Unknown" in queue_one(0.55, product_id="nope")["rejected"][0]["error"]
 
-    def test_unknown_current_bid(self, test_db):
-        ProductDatabase.upsert_product("sku-2", "Tray", "c1", "Shopping", "ag1")
-        assert "unknown" in queue_one(0.55, product_id="sku-2")["rejected"][0]["error"]
+    @pytest.mark.parametrize("current", [None, 0.0])
+    def test_first_bid_for_product_without_bid(self, test_db, current, monkeypatch):
+        monkeypatch.setattr(settings, "bid_max_change_pct", 50.0)  # cap doesn't apply without a current bid
+        ProductDatabase.upsert_product("sku-2", "New Shrub", "c1", "Shopping", "ag1", max_cpc=current)
+        result = queue_one(0.06, product_id="sku-2")
+        assert result["rejected"] == []
+        assert result["accepted"][0]["new_max_cpc"] == 0.06
+
+    def test_first_bid_still_bounded(self, test_db):
+        ProductDatabase.upsert_product("sku-2", "New Shrub", "c1", "Shopping", "ag1")
+        assert "maximum" in queue_one(6.00, product_id="sku-2")["rejected"][0]["error"]
+
+    def test_requires_ad_group(self, test_db):
+        ProductDatabase.upsert_product("sku-3", "Orphan", "c1", "Shopping", None)
+        assert "ad group" in queue_one(0.06, product_id="sku-3")["rejected"][0]["error"]
 
     def test_non_numeric(self, product):
         assert "number" in queue_one("lots")["rejected"][0]["error"]

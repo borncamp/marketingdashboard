@@ -12,12 +12,16 @@ from app.database import BidChangeDatabase, ProductDatabase
 
 
 def limits() -> dict:
-    return {
+    result = {
         "min_bid": settings.bid_min,
         "max_bid": settings.bid_max,
-        "max_change_pct": settings.bid_max_change_pct,
         "max_batch": settings.bid_max_batch,
     }
+    # Omitted (not null) when disabled: older copies of the Google Ads script
+    # treat any present value as a cap.
+    if settings.bid_max_change_pct is not None:
+        result["max_change_pct"] = settings.bid_max_change_pct
+    return result
 
 
 def validate_change(product: Optional[dict], new_max_cpc: float) -> Optional[str]:
@@ -27,20 +31,24 @@ def validate_change(product: Optional[dict], new_max_cpc: float) -> Optional[str
     if not product.get("ad_group_id"):
         return "No ad group known for this product yet; wait for the next Google Ads sync."
     current = product.get("max_cpc")
-    if current is None or current <= 0:
-        return "Current max CPC unknown; wait for the next Google Ads sync to report it."
+    if current is not None and current <= 0:
+        current = None  # no bid set yet (e.g. a new product)
     if new_max_cpc is None or new_max_cpc != new_max_cpc:  # None or NaN
         return "new_max_cpc is required."
     if new_max_cpc < settings.bid_min:
         return f"Below the minimum bid of ${settings.bid_min:.2f}."
     if new_max_cpc > settings.bid_max:
         return f"Above the maximum bid of ${settings.bid_max:.2f}."
-    change_pct = abs(new_max_cpc - current) / current * 100
-    if change_pct > settings.bid_max_change_pct + 1e-9:
-        return (
-            f"Change of {change_pct:.0f}% from ${current:.2f} exceeds the {settings.bid_max_change_pct:.0f}% limit. "
-            "Make it in smaller steps across runs."
-        )
+    if current is None:
+        return None  # first bid for this product: only min/max apply
+    max_pct = settings.bid_max_change_pct
+    if max_pct is not None:
+        change_pct = abs(new_max_cpc - current) / current * 100
+        if change_pct > max_pct + 1e-9:
+            return (
+                f"Change of {change_pct:.0f}% from ${current:.2f} exceeds the {max_pct:.0f}% limit. "
+                "Make it in smaller steps across runs."
+            )
     if round(new_max_cpc, 2) == round(current, 2):
         return f"Already ${current:.2f}."
     return None

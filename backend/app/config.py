@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     # Guardrails for max CPC changes queued through the connector (USD)
     bid_min: float = 0.05
     bid_max: float = 2.00
-    bid_max_change_pct: float = 50.0
+    bid_max_change_pct: Optional[float] = None  # unset = no cap on % change per adjustment
     bid_max_batch: int = 50
 
     # Background Tasks

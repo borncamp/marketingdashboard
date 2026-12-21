@@ -32,7 +32,8 @@ product performance and change per-product max CPC bids.
   bid, reason) and get the user's explicit confirmation.
 - Changes are queued and go live on the next hourly Google Ads script run, not
   immediately. Say so.
-- Bids are limited (see get_bid_limits). Large moves must be made in steps.
+- Bids must stay within the min/max in get_bid_limits. Products with no
+  current bid on record can be given a first bid.
 - Data can be stale out of season: check latest_data_date before drawing
   conclusions from "no clicks".
 """
