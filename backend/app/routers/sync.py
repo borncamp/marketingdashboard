@@ -1,12 +1,13 @@
 """
 Sync API endpoints for receiving data from Google Ads Scripts.
 """
-from fastapi import APIRouter, HTTPException, Header
+from fastapi import APIRouter, HTTPException, Header, Depends
 from typing import Optional, List
 from pydantic import BaseModel, Field
 from app.database import CampaignDatabase, ProductDatabase
 from app.config import settings
 from datetime import date as DateType
+from app.auth import verify_credentials, verify_sync_access
 
 router = APIRouter(prefix="/api/sync", tags=["sync"])
 
@@ -37,7 +38,7 @@ class SyncRequest(BaseModel):
 @router.post("/push")
 async def push_campaign_data(
     sync_data: SyncRequest,
-    x_api_key: Optional[str] = Header(None, alias="X-API-Key", description="Optional API key for authentication")
+    _auth: str = Depends(verify_sync_access)
 ):
     """
     Receive campaign data pushed from Google Ads Script.
@@ -47,18 +48,10 @@ async def push_campaign_data(
 
     Args:
         sync_data: Campaign data to sync
-        x_api_key: Optional API key for basic authentication
 
     Returns:
         Success status and counts of processed records
     """
-    # Validate API key if configured
-    if settings.sync_api_key:
-        if not x_api_key or x_api_key != settings.sync_api_key:
-            raise HTTPException(
-                status_code=401,
-                detail="Invalid or missing API key"
-            )
 
     try:
         # Convert Pydantic models to dict for database
@@ -102,7 +95,7 @@ async def push_campaign_data(
 
 
 @router.get("/status")
-async def get_sync_status():
+async def get_sync_status(username: str = Depends(verify_credentials)):
     """
     Get the status of the last data sync.
 
@@ -145,7 +138,7 @@ class ProductSyncRequest(BaseModel):
 @router.post("/push-products")
 async def push_product_data(
     sync_data: ProductSyncRequest,
-    x_api_key: Optional[str] = Header(None, alias="X-API-Key", description="Optional API key for authentication")
+    _auth: str = Depends(verify_sync_access)
 ):
     """
     Receive Shopping product data pushed from Google Ads Script.
@@ -155,18 +148,10 @@ async def push_product_data(
 
     Args:
         sync_data: Product data to sync
-        x_api_key: Optional API key for basic authentication
 
     Returns:
         Success status and counts of processed records
     """
-    # Validate API key if configured
-    if settings.sync_api_key:
-        if not x_api_key or x_api_key != settings.sync_api_key:
-            raise HTTPException(
-                status_code=401,
-                detail="Invalid or missing API key"
-            )
 
     try:
         # Convert Pydantic models to dict for database

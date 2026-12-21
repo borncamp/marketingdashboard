@@ -9,7 +9,7 @@ from datetime import date
 class TestSyncRouter:
     """Test sync API endpoints."""
 
-    def test_push_campaign_data_success(self, client):
+    def test_push_campaign_data_success(self, client, auth_headers):
         """Test pushing campaign data successfully."""
         sync_data = {
             "campaigns": [
@@ -37,7 +37,7 @@ class TestSyncRouter:
             "source": "google_ads_script"
         }
 
-        response = client.post("/api/sync/push", json=sync_data)
+        response = client.post("/api/sync/push", json=sync_data, headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
@@ -45,7 +45,7 @@ class TestSyncRouter:
         assert data['campaigns_processed'] == 1
         assert data['metrics_processed'] == 2
 
-    def test_push_campaign_data_multiple_campaigns(self, client):
+    def test_push_campaign_data_multiple_campaigns(self, client, auth_headers):
         """Test pushing multiple campaigns."""
         sync_data = {
             "campaigns": [
@@ -66,7 +66,7 @@ class TestSyncRouter:
             ]
         }
 
-        response = client.post("/api/sync/push", json=sync_data)
+        response = client.post("/api/sync/push", json=sync_data, headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
@@ -145,15 +145,15 @@ class TestSyncRouter:
 
         assert response.status_code == 401
 
-    def test_get_sync_status_no_data(self, client):
+    def test_get_sync_status_no_data(self, client, auth_headers):
         """Test getting sync status when no sync has occurred."""
-        response = client.get("/api/sync/status")
+        response = client.get("/api/sync/status", headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
         assert data['has_data'] is False
 
-    def test_get_sync_status_with_data(self, client):
+    def test_get_sync_status_with_data(self, client, auth_headers):
         """Test getting sync status after successful sync."""
         # First sync some data
         sync_data = {
@@ -174,10 +174,10 @@ class TestSyncRouter:
             ]
         }
 
-        client.post("/api/sync/push", json=sync_data)
+        client.post("/api/sync/push", json=sync_data, headers=auth_headers)
 
         # Check status
-        response = client.get("/api/sync/status")
+        response = client.get("/api/sync/status", headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
@@ -186,7 +186,7 @@ class TestSyncRouter:
         assert data['metrics_count'] == 1
         assert data['status'] == 'success'
 
-    def test_push_product_data_success(self, client):
+    def test_push_product_data_success(self, client, auth_headers):
         """Test pushing product data successfully."""
         sync_data = {
             "products": [
@@ -208,7 +208,7 @@ class TestSyncRouter:
             "source": "google_ads_script"
         }
 
-        response = client.post("/api/sync/push-products", json=sync_data)
+        response = client.post("/api/sync/push-products", json=sync_data, headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
@@ -264,7 +264,7 @@ class TestSyncRouter:
 
         assert response.status_code == 401
 
-    def test_push_campaign_data_average_cpc_conversion(self, client):
+    def test_push_campaign_data_average_cpc_conversion(self, client, auth_headers):
         """Test that average_cpc is converted to cpc."""
         sync_data = {
             "campaigns": [
@@ -284,7 +284,7 @@ class TestSyncRouter:
             ]
         }
 
-        response = client.post("/api/sync/push", json=sync_data)
+        response = client.post("/api/sync/push", json=sync_data, headers=auth_headers)
 
         assert response.status_code == 200
 
@@ -301,7 +301,7 @@ class TestSyncRouter:
             assert row[1] == 1.5  # Should be converted from micros
             assert row[2] == 'USD'  # Should be USD not count
 
-    def test_push_campaign_data_zero_clicks_creates_zero_cpc(self, client):
+    def test_push_campaign_data_zero_clicks_creates_zero_cpc(self, client, auth_headers):
         """Test that when clicks=0 and no average_cpc, a cpc=0 metric is created."""
         sync_data = {
             "campaigns": [
@@ -333,7 +333,7 @@ class TestSyncRouter:
             ]
         }
 
-        response = client.post("/api/sync/push", json=sync_data)
+        response = client.post("/api/sync/push", json=sync_data, headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
@@ -353,7 +353,7 @@ class TestSyncRouter:
             assert row[0] == 0.0  # CPC should be 0
             assert row[1] == 'USD'  # Unit should be USD
 
-    def test_push_campaign_data_with_clicks_no_auto_cpc(self, client):
+    def test_push_campaign_data_with_clicks_no_auto_cpc(self, client, auth_headers):
         """Test that when clicks>0, no automatic cpc=0 is created."""
         sync_data = {
             "campaigns": [
@@ -379,7 +379,7 @@ class TestSyncRouter:
             ]
         }
 
-        response = client.post("/api/sync/push", json=sync_data)
+        response = client.post("/api/sync/push", json=sync_data, headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
@@ -397,7 +397,7 @@ class TestSyncRouter:
 
             assert count == 0  # No CPC metric should exist
 
-    def test_push_campaign_data_database_error(self, client, monkeypatch):
+    def test_push_campaign_data_database_error(self, client, auth_headers, monkeypatch):
         """Test pushing campaign data when database fails."""
         from app.database import CampaignDatabase
 
@@ -418,12 +418,12 @@ class TestSyncRouter:
             ]
         }
 
-        response = client.post("/api/sync/push", json=sync_data)
+        response = client.post("/api/sync/push", json=sync_data, headers=auth_headers)
 
         assert response.status_code == 500
         assert "Failed to sync data" in response.json()['detail']
 
-    def test_push_product_data_database_error(self, client, monkeypatch):
+    def test_push_product_data_database_error(self, client, auth_headers, monkeypatch):
         """Test pushing product data when database fails."""
         from app.database import ProductDatabase
 
@@ -444,7 +444,26 @@ class TestSyncRouter:
             ]
         }
 
-        response = client.post("/api/sync/push-products", json=sync_data)
+        response = client.post("/api/sync/push-products", json=sync_data, headers=auth_headers)
 
         assert response.status_code == 500
         assert "Failed to sync product data" in response.json()['detail']
+
+
+@pytest.mark.unit
+class TestPushFailsClosed:
+    """Push endpoints must reject anonymous requests even with no SYNC_API_KEY set."""
+
+    @pytest.mark.parametrize("path", ["/api/sync/push", "/api/sync/push-products", "/api/shopify/push"])
+    def test_anonymous_push_rejected_without_key_configured(self, client, monkeypatch, path):
+        from app.config import settings
+        monkeypatch.setattr(settings, 'sync_api_key', None)
+        response = client.post(path, json={})
+        assert response.status_code == 401
+
+    @pytest.mark.parametrize("path", ["/api/sync/push", "/api/sync/push-products", "/api/shopify/push"])
+    def test_any_api_key_rejected_when_none_configured(self, client, monkeypatch, path):
+        from app.config import settings
+        monkeypatch.setattr(settings, 'sync_api_key', None)
+        response = client.post(path, json={}, headers={"X-API-Key": ""})
+        assert response.status_code == 401

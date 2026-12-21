@@ -35,7 +35,7 @@ export default function MetricsSummary({ campaigns, period, onPeriodChange }: Me
         fetch(`/api/campaigns/all/metrics/clicks?days=${period}`, { headers }).then(r => r.json()),
         fetch(`/api/campaigns/all/metrics/impressions?days=${period}`, { headers }).then(r => r.json()),
         fetch(`/api/campaigns/all/metrics/conversions?days=${period}`, { headers }).then(r => r.json()),
-        fetch(`/api/shopify/metrics?days=${period}`).then(r => r.json()).catch(() => ({ total_revenue: 0, total_shipping_cost: 0, total_orders: 0 })),
+        fetch(`/api/shopify/metrics?days=${period}`, { headers }).then(r => r.json()).catch(() => ({ total_revenue: 0, total_shipping_cost: 0, total_orders: 0 })),
       ]);
 
       // Sum up all data points across all campaigns

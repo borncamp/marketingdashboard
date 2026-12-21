@@ -9,7 +9,7 @@
 set -e
 
 # Configuration
-SERVER_IP="46.224.115.100"
+SERVER_IP="167.233.153.6"  # marketing.brianborncamp.com (verify: dig +short marketing.brianborncamp.com)
 SERVER_USER="root"
 DOMAIN="marketing.brianborncamp.com"
 APP_DIR="/opt/marketing-tracker"

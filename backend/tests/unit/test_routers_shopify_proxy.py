@@ -12,7 +12,7 @@ class TestShopifyProxyFetchOrders:
     """Test Shopify proxy fetch orders endpoint."""
 
     @patch('httpx.AsyncClient')
-    async def test_fetch_orders_success(self, mock_client_class, client):
+    async def test_fetch_orders_success(self, mock_client_class, client, auth_headers):
         """Test successfully fetching orders from Shopify."""
         # Mock httpx AsyncClient
         mock_client = AsyncMock()
@@ -39,7 +39,7 @@ class TestShopifyProxyFetchOrders:
             "days": 30
         }
 
-        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials)
+        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials, headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
@@ -49,7 +49,7 @@ class TestShopifyProxyFetchOrders:
         assert data['orders'][0]['id'] == "12345"
 
     @patch('httpx.AsyncClient')
-    async def test_fetch_orders_invalid_token(self, mock_client_class, client):
+    async def test_fetch_orders_invalid_token(self, mock_client_class, client, auth_headers):
         """Test fetching orders with invalid access token."""
         # Mock 401 response
         mock_client = AsyncMock()
@@ -67,7 +67,7 @@ class TestShopifyProxyFetchOrders:
             "days": 30
         }
 
-        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials)
+        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials, headers=auth_headers)
 
         # The endpoint should return the 401 error - allow 401 or 500 as both can occur depending on error handling
         assert response.status_code in [401, 500]
@@ -75,7 +75,7 @@ class TestShopifyProxyFetchOrders:
             assert "Invalid Shopify access token" in response.json()['detail']
 
     @patch('httpx.AsyncClient')
-    async def test_fetch_orders_shopify_api_error(self, mock_client_class, client):
+    async def test_fetch_orders_shopify_api_error(self, mock_client_class, client, auth_headers):
         """Test fetching orders with Shopify API error."""
         # Mock 500 error
         mock_client = AsyncMock()
@@ -93,13 +93,13 @@ class TestShopifyProxyFetchOrders:
             "days": 30
         }
 
-        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials)
+        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials, headers=auth_headers)
 
         assert response.status_code == 500
         assert "Shopify API error" in response.json()['detail']
 
     @patch('httpx.AsyncClient')
-    async def test_fetch_orders_timeout(self, mock_client_class, client):
+    async def test_fetch_orders_timeout(self, mock_client_class, client, auth_headers):
         """Test fetching orders with timeout."""
         # Mock timeout exception
         import httpx
@@ -115,25 +115,25 @@ class TestShopifyProxyFetchOrders:
             "days": 30
         }
 
-        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials)
+        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials, headers=auth_headers)
 
         assert response.status_code == 504
         assert "timed out" in response.json()['detail']
 
-    def test_fetch_orders_missing_credentials(self, client):
+    def test_fetch_orders_missing_credentials(self, client, auth_headers):
         """Test fetching orders with missing required fields."""
         credentials = {
             "shop_name": "test-shop"
             # Missing access_token
         }
 
-        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials)
+        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials, headers=auth_headers)
 
         # FastAPI should return validation error
         assert response.status_code == 422
 
     @patch('httpx.AsyncClient')
-    async def test_fetch_orders_custom_days(self, mock_client_class, client):
+    async def test_fetch_orders_custom_days(self, mock_client_class, client, auth_headers):
         """Test fetching orders with custom days parameter."""
         mock_client = AsyncMock()
         mock_response = Mock()
@@ -150,7 +150,7 @@ class TestShopifyProxyFetchOrders:
             "days": 7
         }
 
-        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials)
+        response = client.post("/api/shopify-proxy/fetch-orders", json=credentials, headers=auth_headers)
 
         assert response.status_code == 200
         # Verify the API was called (checking mock was used)

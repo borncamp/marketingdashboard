@@ -21,7 +21,7 @@ class ShopifyCredentials(BaseModel):
 
 
 @router.post("/fetch-orders")
-async def fetch_orders(credentials: ShopifyCredentials):
+async def fetch_orders(credentials: ShopifyCredentials, username: str = Depends(verify_credentials)):
     """
     Fetch orders from Shopify on behalf of the browser.
     This avoids CORS issues since the backend can call Shopify directly.

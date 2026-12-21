@@ -10,6 +10,7 @@ import MetaBulkGenerator from './components/MetaBulkGenerator';
 import ProfitTracker from './components/ProfitTracker';
 import SalesReport from './components/SalesReport';
 import PickList from './components/PickList';
+import PlugOrderBrackets from './components/PlugOrderBrackets';
 import Login from './components/Login';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 
@@ -122,6 +123,17 @@ function AppContent() {
         📋 Pick List
       </button>
       <button
+        onClick={() => navigateToPage('plug-brackets')}
+        className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
+          currentPage === 'plug-brackets'
+            ? 'bg-teal-100 text-teal-800'
+            : 'bg-teal-50 text-teal-700 hover:bg-teal-100'
+        }`}
+        title="Plug Order Brackets"
+      >
+        🌱 Plugs
+      </button>
+      <button
         onClick={() => navigateToPage('profit')}
         className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
           currentPage === 'profit'
@@ -160,12 +172,15 @@ function AppContent() {
   }, []);
 
   useEffect(() => {
-    checkDataStatus();
-  }, []);
+    if (isAuthenticated) checkDataStatus();
+  }, [isAuthenticated]);
 
   const checkDataStatus = async () => {
     try {
-      const response = await fetch('/api/sync/status');
+      const credentials = sessionStorage.getItem('authCredentials');
+      const response = await fetch('/api/sync/status', {
+        headers: credentials ? { Authorization: `Basic ${credentials}` } : {},
+      });
       const data = await response.json();
       setHasData(data.has_data);
     } catch (error) {
@@ -240,6 +255,30 @@ function AppContent() {
         </header>
         <main>
           <PickList />
+        </main>
+      </div>
+    );
+  }
+
+  // Show Plug Order Brackets page if requested
+  if (currentPage === 'plug-brackets') {
+    return (
+      <div className="min-h-screen bg-gray-50">
+        <header className="bg-white shadow-sm">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+            <div className="flex items-center justify-between">
+              <div>
+                <h1 className="text-3xl font-bold text-gray-900">Plug Order Brackets</h1>
+                <p className="mt-1 text-sm text-gray-500">
+                  Orders by total 2&quot; Plug quantity
+                </p>
+              </div>
+              <NavigationButtons />
+            </div>
+          </div>
+        </header>
+        <main>
+          <PlugOrderBrackets />
         </main>
       </div>
     );

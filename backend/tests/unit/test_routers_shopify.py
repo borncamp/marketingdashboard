@@ -10,7 +10,7 @@ from app.database import ShopifyDatabase, ShippingDatabase
 class TestShopifyRouter:
     """Test Shopify API endpoints."""
 
-    def test_push_shopify_data_success(self, client):
+    def test_push_shopify_data_success(self, client, auth_headers):
         """Test pushing Shopify daily metrics successfully."""
         sync_data = {
             "daily_metrics": [
@@ -25,14 +25,14 @@ class TestShopifyRouter:
             "source": "shopify_script"
         }
 
-        response = client.post("/api/shopify/push", json=sync_data)
+        response = client.post("/api/shopify/push", json=sync_data, headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
         assert data['success'] is True
         assert data['records_processed'] == 1
 
-    def test_push_shopify_data_multiple_days(self, client):
+    def test_push_shopify_data_multiple_days(self, client, auth_headers):
         """Test pushing multiple days of data."""
         sync_data = {
             "daily_metrics": [
@@ -47,7 +47,7 @@ class TestShopifyRouter:
             ]
         }
 
-        response = client.post("/api/shopify/push", json=sync_data)
+        response = client.post("/api/shopify/push", json=sync_data, headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
@@ -103,7 +103,7 @@ class TestShopifyRouter:
 
         assert response.status_code == 401
 
-    def test_get_shopify_metrics(self, client):
+    def test_get_shopify_metrics(self, client, auth_headers):
         """Test getting Shopify metrics summary."""
         from app.database import ShippingDatabase
         # Add some test data - create 2 orders per day for 7 days
@@ -125,7 +125,7 @@ class TestShopifyRouter:
                 }
                 ShippingDatabase.upsert_order(order)
 
-        response = client.get("/api/shopify/metrics?days=7")
+        response = client.get("/api/shopify/metrics?days=7", headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
@@ -137,7 +137,7 @@ class TestShopifyRouter:
         assert data['total_shipping_revenue'] == 140.0  # 10 * 2 orders * 7 days
         assert data['total_orders'] == 14  # 2 orders * 7 days
 
-    def test_get_shopify_metrics_custom_days(self, client):
+    def test_get_shopify_metrics_custom_days(self, client, auth_headers):
         """Test getting metrics with custom day range."""
         from app.database import ShippingDatabase
         for i in range(30):
@@ -157,14 +157,14 @@ class TestShopifyRouter:
             }
             ShippingDatabase.upsert_order(order)
 
-        response = client.get("/api/shopify/metrics?days=14")
+        response = client.get("/api/shopify/metrics?days=14", headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
         assert data['total_revenue'] == 700.0  # 50 * 14 days
         assert data['total_orders'] == 14
 
-    def test_get_shopify_time_series(self, client):
+    def test_get_shopify_time_series(self, client, auth_headers):
         """Test getting time series data."""
         from app.database import ShippingDatabase
         for i in range(5):
@@ -184,7 +184,7 @@ class TestShopifyRouter:
             }
             ShippingDatabase.upsert_order(order)
 
-        response = client.get("/api/shopify/metrics/revenue?days=7")
+        response = client.get("/api/shopify/metrics/revenue?days=7", headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()

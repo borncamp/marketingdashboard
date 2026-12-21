@@ -155,6 +155,14 @@ export const ordersApi = {
     return response.data;
   },
 
+  async getPlugOrderBrackets(startDate: string): Promise<{
+    "4_or_less": number; "5_to_10": number; "11_to_20": number;
+    "21_to_40": number; over_40: number; total: number;
+  }> {
+    const response = await apiClient.get('/api/shopify/plug-order-brackets', { params: { start_date: startDate } });
+    return response.data;
+  },
+
   async getPickList(orderNumbers: number[]): Promise<{
     items: Array<{ product_title: string; variant_title: string | null; total_quantity: number }>;
     found: number[];

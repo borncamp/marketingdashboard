@@ -6,7 +6,7 @@ from typing import Optional, List
 from pydantic import BaseModel, Field
 from app.database import ShopifyDatabase, SettingsDatabase, ShippingDatabase
 from app.config import settings
-from app.auth import verify_credentials
+from app.auth import verify_credentials, verify_sync_access
 from app.routers.shipping import calculate_order_shipping_cost
 from datetime import date as DateType
 
@@ -31,7 +31,7 @@ class ShopifySyncRequest(BaseModel):
 @router.post("/push")
 async def push_shopify_data(
     sync_data: ShopifySyncRequest,
-    x_api_key: Optional[str] = Header(None, alias="X-API-Key", description="Optional API key for authentication")
+    _auth: str = Depends(verify_sync_access)
 ):
     """
     Receive Shopify order data pushed from external scripts.
@@ -41,18 +41,10 @@ async def push_shopify_data(
 
     Args:
         sync_data: Daily metrics data to sync
-        x_api_key: Optional API key for basic authentication
 
     Returns:
         Success status and counts of processed records
     """
-    # Validate API key if configured
-    if settings.sync_api_key:
-        if not x_api_key or x_api_key != settings.sync_api_key:
-            raise HTTPException(
-                status_code=401,
-                detail="Invalid or missing API key"
-            )
 
     try:
         # Convert Pydantic models to dict for database
@@ -85,7 +77,7 @@ async def push_shopify_data(
 
 
 @router.get("/metrics")
-async def get_shopify_metrics(days: int = 7):
+async def get_shopify_metrics(days: int = 7, username: str = Depends(verify_credentials)):
     """
     Get aggregated Shopify metrics for the last N days.
 
@@ -115,7 +107,7 @@ async def get_shopify_metrics(days: int = 7):
 
 
 @router.get("/metrics/{metric_name}")
-async def get_shopify_time_series(metric_name: str, days: int = 30):
+async def get_shopify_time_series(metric_name: str, days: int = 30, username: str = Depends(verify_credentials)):
     """
     Get time series data for a specific Shopify metric.
 
@@ -317,7 +309,7 @@ async def get_order_detail(
 
 
 @router.get("/daily-metrics")
-async def get_daily_metrics(days: int = 30):
+async def get_daily_metrics(days: int = 30, username: str = Depends(verify_credentials)):
     """
     Get daily time series metrics for Shopify data.
 
@@ -369,7 +361,7 @@ async def get_daily_metrics(days: int = 30):
 
 
 @router.get("/monthly-summary")
-async def get_monthly_summary(months: int = 12, start_date: Optional[str] = None):
+async def get_monthly_summary(months: int = 12, start_date: Optional[str] = None, username: str = Depends(verify_credentials)):
     """
     Get monthly aggregated Shopify revenue, shipping, and order data.
 
@@ -391,7 +383,7 @@ async def get_monthly_summary(months: int = 12, start_date: Optional[str] = None
 
 
 @router.get("/product-sales")
-async def get_product_sales(start_date: Optional[str] = None):
+async def get_product_sales(start_date: Optional[str] = None, username: str = Depends(verify_credentials)):
     """
     Get product-level sales aggregated by product title and variant.
 
@@ -415,7 +407,7 @@ async def get_product_sales(start_date: Optional[str] = None):
 
 
 @router.get("/plug-plant-counts")
-async def get_plug_plant_counts(start_date: Optional[str] = None):
+async def get_plug_plant_counts(start_date: Optional[str] = None, username: str = Depends(verify_credentials)):
     """
     Get individual plant counts for 2" Plug products, accounting for pack size variants.
 
@@ -438,12 +430,37 @@ async def get_plug_plant_counts(start_date: Optional[str] = None):
         )
 
 
+@router.get("/plug-order-brackets")
+async def get_plug_order_brackets(start_date: Optional[str] = None, username: str = Depends(verify_credentials)):
+    """
+    Count orders containing 2" Plug items by total plug-plant quantity bracket.
+
+    Brackets: <=4, 5-10, 11-20, 21-40, >40. Orders with no plug items are excluded.
+
+    Args:
+        start_date: Date cutoff in YYYY-MM-DD format (defaults to 1 year ago)
+
+    Returns:
+        Object with counts per bracket and a total order count
+    """
+    try:
+        if not start_date:
+            from datetime import date, timedelta
+            start_date = str(date.today() - timedelta(days=365))
+        return ShopifyDatabase.get_plug_order_brackets(start_date)
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to fetch plug order brackets: {str(e)}"
+        )
+
+
 class PickListRequest(BaseModel):
     order_numbers: List[int] = Field(..., description="List of Shopify order numbers to aggregate")
 
 
 @router.post("/pick-list")
-async def get_pick_list(request: PickListRequest):
+async def get_pick_list(request: PickListRequest, username: str = Depends(verify_credentials)):
     """
     Aggregate line items across multiple order numbers into a pick list.
 

@@ -8,7 +8,7 @@
 set -e  # Exit on error
 
 # Configuration
-SERVER_IP="46.224.115.100"
+SERVER_IP="167.233.153.6"  # marketing.brianborncamp.com (verify: dig +short marketing.brianborncamp.com)
 SERVER_USER="root"  # Change if using a different user
 DOMAIN="marketing.brianborncamp.com"
 APP_DIR="/opt/marketing-tracker"

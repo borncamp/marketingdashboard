@@ -834,6 +834,48 @@ class ShopifyDatabase:
             return [dict(row) for row in cursor.fetchall()]
 
     @staticmethod
+    def get_plug_order_brackets(start_date: str) -> dict:
+        """Count orders by total 2" Plug plant quantity bracket since start_date."""
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT
+                    SUM(CASE WHEN order_plants <= 4              THEN 1 ELSE 0 END) AS four_or_less,
+                    SUM(CASE WHEN order_plants BETWEEN 5 AND 10  THEN 1 ELSE 0 END) AS five_to_ten,
+                    SUM(CASE WHEN order_plants BETWEEN 11 AND 20 THEN 1 ELSE 0 END) AS eleven_to_twenty,
+                    SUM(CASE WHEN order_plants BETWEEN 21 AND 40 THEN 1 ELSE 0 END) AS twenty_one_to_forty,
+                    SUM(CASE WHEN order_plants > 40              THEN 1 ELSE 0 END) AS over_forty,
+                    COUNT(*) AS total
+                FROM (
+                    SELECT
+                        o.id,
+                        SUM(i.quantity * CASE
+                            WHEN i.variant_title LIKE '40 Pack%' THEN 40
+                            WHEN i.variant_title LIKE '20 Pack%' THEN 20
+                            WHEN i.variant_title LIKE '10 Pack%' THEN 10
+                            WHEN i.variant_title LIKE '4 Pack%'  THEN 4
+                            ELSE 1
+                        END) AS order_plants
+                    FROM shopify_order_items i
+                    JOIN shopify_orders o ON i.order_id = o.id
+                    WHERE o.order_date >= ?
+                      AND i.product_title LIKE '%2" Plug%'
+                    GROUP BY o.id
+                )
+            """, (start_date,))
+            row = cursor.fetchone()
+            if row is None:
+                return {"4_or_less": 0, "5_to_10": 0, "11_to_20": 0, "21_to_40": 0, "over_40": 0, "total": 0}
+            return {
+                "4_or_less": row["four_or_less"]       or 0,
+                "5_to_10":   row["five_to_ten"]         or 0,
+                "11_to_20":  row["eleven_to_twenty"]    or 0,
+                "21_to_40":  row["twenty_one_to_forty"] or 0,
+                "over_40":   row["over_forty"]           or 0,
+                "total":     row["total"]                or 0,
+            }
+
+    @staticmethod
     def get_pick_list(order_numbers: List[int]) -> dict:
         """Aggregate line items across a list of order numbers.
 

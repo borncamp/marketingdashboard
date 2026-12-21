@@ -9,7 +9,7 @@
 set -e
 
 # Configuration
-SERVER_IP="46.224.115.100"
+SERVER_IP="167.233.153.6"  # marketing.brianborncamp.com (verify: dig +short marketing.brianborncamp.com)
 SERVER_USER="root"
 DOMAIN="marketing.brianborncamp.com"
 APP_DIR="/opt/marketing-tracker"
@@ -63,7 +63,11 @@ ssh ${SERVER_USER}@${SERVER_IP} bash << 'ENDSSH'
     # Build only what changed (Docker layer caching)
     docker-compose build
 
-    # Restart containers
+    # docker-compose v1.29 crashes (KeyError: 'ContainerConfig') when it
+    # recreates containers on newer Docker engines, so remove them first.
+    # This only removes containers; the campaign-data volume is kept.
+    docker-compose stop
+    docker-compose rm -f
     docker-compose up -d
 
     # Quick health check
