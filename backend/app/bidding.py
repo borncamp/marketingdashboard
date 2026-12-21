@@ -15,8 +15,9 @@ def limits() -> dict:
     result = {
         "min_bid": settings.bid_min,
         "max_bid": settings.bid_max,
-        "max_batch": settings.bid_max_batch,
     }
+    if settings.bid_max_batch is not None:
+        result["max_batch"] = settings.bid_max_batch
     # Omitted (not null) when disabled: older copies of the Google Ads script
     # treat any present value as a cap.
     if settings.bid_max_change_pct is not None:
@@ -59,7 +60,7 @@ def queue_changes(changes: List[dict], source: str = "claude") -> dict:
     Validate and queue changes of the form
     {product_id, campaign_id, new_max_cpc, reason?}. Returns accepted and rejected lists.
     """
-    if len(changes) > settings.bid_max_batch:
+    if settings.bid_max_batch is not None and len(changes) > settings.bid_max_batch:
         return {
             "accepted": [],
             "rejected": [{"change": None, "error": f"At most {settings.bid_max_batch} changes per request."}],

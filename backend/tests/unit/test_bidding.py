@@ -88,7 +88,14 @@ class TestValidation:
     def test_non_numeric(self, product):
         assert "number" in queue_one("lots")["rejected"][0]["error"]
 
-    def test_batch_limit(self, product, monkeypatch):
+    def test_no_batch_limit_by_default(self, test_db):
+        for i in range(150):
+            ProductDatabase.upsert_product(f"p{i}", f"Plant {i}", "c1", "Shopping", "ag1")
+        changes = [{"product_id": f"p{i}", "campaign_id": "c1", "new_max_cpc": 0.06} for i in range(150)]
+        result = bidding.queue_changes(changes)
+        assert len(result["accepted"]) == 150 and result["rejected"] == []
+
+    def test_batch_limit_when_configured(self, product, monkeypatch):
         monkeypatch.setattr(settings, "bid_max_batch", 2)
         changes = [{"product_id": "sku-1", "campaign_id": "c1", "new_max_cpc": 0.55}] * 3
         result = bidding.queue_changes(changes)
@@ -114,6 +121,7 @@ class TestScriptEndpoints:
         body = client.get("/api/bid-changes/pending", headers=keyed).json()
         assert len(body["changes"]) == 1
         assert body["limits"]["max_bid"] == settings.bid_max
+        assert "max_batch" not in body["limits"]
 
     def test_results_applied_updates_product_bid(self, client, product, keyed):
         change = queue_one(0.60)["accepted"][0]

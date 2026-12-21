@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     bid_min: float = 0.05
     bid_max: float = 2.00
     bid_max_change_pct: Optional[float] = None  # unset = no cap on % change per adjustment
-    bid_max_batch: int = 50
+    bid_max_batch: Optional[int] = None  # unset = no limit on changes per request
 
     # Background Tasks
     shopify_sync_interval_minutes: int = 10  # How often to sync Shopify data (default: 10 minutes)
