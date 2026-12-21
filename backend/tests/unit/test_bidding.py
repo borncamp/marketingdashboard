@@ -37,7 +37,7 @@ def queue_one(new_max_cpc, product_id="sku-1", campaign_id="c1"):
 @pytest.mark.unit
 class TestValidation:
     @pytest.mark.parametrize("bid,fragment", [
-        (0.01, "minimum"),
+        (0.001, "minimum"),  # rounds to $0.00
         (2.50, "maximum"),
         (0.50, "Already"),
     ])
@@ -235,3 +235,9 @@ class TestMCPConnector:
         change_id = queue_one(0.60)["accepted"][0]["id"]
         assert call_tool(client, "cancel_bid_change", {"change_id": change_id}) == {"cancelled": change_id}
         assert "error" in call_tool(client, "cancel_bid_change", {"change_id": change_id})
+
+
+@pytest.mark.unit
+def test_one_cent_is_allowed(product):
+    assert settings.bid_min == 0.01
+    assert queue_one(0.01)["accepted"][0]["new_max_cpc"] == 0.01

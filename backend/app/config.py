@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     mcp_allowed_origins: str = "https://claude.ai,https://claude.com,https://marketing.brianborncamp.com,http://localhost:*"
 
     # Guardrails for max CPC changes queued through the connector (USD)
-    bid_min: float = 0.05
+    bid_min: float = 0.01  # Google Ads' lowest allowed bid
     bid_max: float = 2.00
     bid_max_change_pct: Optional[float] = None  # unset = no cap on % change per adjustment
     bid_max_batch: Optional[int] = None  # unset = no limit on changes per request
