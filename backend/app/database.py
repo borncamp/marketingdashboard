@@ -4,12 +4,39 @@ Uses SQLite for lightweight, serverless storage.
 """
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from pathlib import Path
 from typing import List, Optional
 import json
 
 DATABASE_PATH = Path(__file__).parent.parent / "data" / "campaigns.db"
+
+# action: set_bid | include | exclude | remove_node
+# prior_state: JSON {"node": "absent"|"excluded"|"biddable", "bid": float|null}, used by revert
+# resolution: resolved | superseded, for failed/conflict changes that no longer need attention
+BID_CHANGES_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS {table} (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campaign_id TEXT NOT NULL,
+        ad_group_id TEXT NOT NULL,
+        product_id TEXT NOT NULL,
+        action TEXT NOT NULL DEFAULT 'set_bid',
+        old_max_cpc REAL,
+        new_max_cpc REAL,
+        prior_state TEXT,
+        group_id TEXT,
+        reason TEXT,
+        source TEXT NOT NULL DEFAULT 'claude',
+        reverts_id INTEGER,
+        status TEXT NOT NULL DEFAULT 'pending',
+        error TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        applied_at TIMESTAMP,
+        resolution TEXT,
+        resolution_note TEXT,
+        resolved_at TIMESTAMP
+    )
+"""
 
 
 @contextmanager
@@ -272,27 +299,59 @@ def init_database():
                 cursor.execute(f"ALTER TABLE shopping_products ADD COLUMN {column} {col_type}")
                 print(f"✓ Migration: Added {column} column to shopping_products table")
 
-        # Queue + audit log of max CPC changes, applied by the Google Ads script
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS bid_changes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                campaign_id TEXT NOT NULL,
-                ad_group_id TEXT NOT NULL,
-                product_id TEXT NOT NULL,
-                old_max_cpc REAL,
-                new_max_cpc REAL NOT NULL,
-                reason TEXT,
-                source TEXT NOT NULL DEFAULT 'claude',
-                reverts_id INTEGER,
-                status TEXT NOT NULL DEFAULT 'pending',
-                error TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                applied_at TIMESTAMP
-            )
-        """)
+        # Queue + audit log of catalog changes (bids and campaign membership),
+        # applied by the Google Ads script
+        cursor.execute(BID_CHANGES_SCHEMA.format(table="bid_changes"))
+        existing_cols = {r[1] for r in cursor.execute("PRAGMA table_info(bid_changes)")}
+        if "action" not in existing_cols:
+            # Rebuild: new columns, and new_max_cpc becomes nullable (excludes have no bid)
+            cursor.execute(BID_CHANGES_SCHEMA.format(table="bid_changes_migrated"))
+            cursor.execute("""
+                INSERT INTO bid_changes_migrated (id, campaign_id, ad_group_id, product_id, action, old_max_cpc,
+                    new_max_cpc, reason, source, reverts_id, status, error, created_at, applied_at)
+                SELECT id, campaign_id, ad_group_id, product_id, 'set_bid', old_max_cpc,
+                    new_max_cpc, reason, source, reverts_id, status, error, created_at, applied_at
+                FROM bid_changes
+            """)
+            cursor.execute("DROP TABLE bid_changes")
+            cursor.execute("ALTER TABLE bid_changes_migrated RENAME TO bid_changes")
+            print("✓ Migration: bid_changes now supports membership actions and resolutions")
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_bid_changes_status
             ON bid_changes(status, created_at)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_bid_changes_target
+            ON bid_changes(ad_group_id, product_id)
+        """)
+
+        # Current Shopping campaign/ad group structure and item membership,
+        # replaced wholesale by each Google Ads script snapshot
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS shopping_ad_groups (
+                ad_group_id TEXT PRIMARY KEY,
+                ad_group_name TEXT,
+                ad_group_status TEXT,
+                campaign_id TEXT NOT NULL,
+                campaign_name TEXT,
+                campaign_status TEXT,
+                snapshot_at TIMESTAMP NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS campaign_membership (
+                ad_group_id TEXT NOT NULL,
+                product_id TEXT NOT NULL,
+                campaign_id TEXT NOT NULL,
+                state TEXT NOT NULL,
+                max_cpc REAL,
+                snapshot_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (ad_group_id, product_id)
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_campaign_membership_product
+            ON campaign_membership(product_id)
         """)
 
         # Migration: Convert average_cpc to cpc with proper unit and value conversion
@@ -1651,61 +1710,125 @@ class ProductDatabase:
         }
 
 
+ACTION_ORDER = {"include": 0, "set_bid": 1, "exclude": 2, "remove_node": 3}
+
+
+def _change_row(row) -> dict:
+    d = dict(row)
+    if d.get("prior_state"):
+        try:
+            d["prior_state"] = json.loads(d["prior_state"])
+        except (TypeError, ValueError):
+            pass
+    return d
+
+
 class BidChangeDatabase:
-    """Queue and audit log of max CPC changes applied by the Google Ads script."""
+    """
+    Queue and audit log of catalog changes applied by the Google Ads script:
+    max CPC bids (set_bid) and campaign membership (include / exclude / remove_node).
+    Changes sharing a group_id (e.g. the two halves of a move) are cancelled,
+    applied and reverted together.
+    """
 
     FINAL_STATUSES = ("applied", "failed", "conflict")
+    RESOLUTIONS = ("resolved", "superseded")
 
     @staticmethod
     def create(campaign_id: str, ad_group_id: str, product_id: str, old_max_cpc: Optional[float],
-               new_max_cpc: float, reason: Optional[str], source: str = "claude",
-               reverts_id: Optional[int] = None) -> dict:
-        """Queue a change. Any older pending change for the same product is cancelled."""
+               new_max_cpc: Optional[float], reason: Optional[str], source: str = "claude",
+               reverts_id: Optional[int] = None, action: str = "set_bid",
+               prior_state: Optional[dict] = None, group_id: Optional[str] = None) -> dict:
+        """
+        Queue a change. Any older pending change for the same product in the same
+        ad group is cancelled, along with the rest of its linked group.
+        """
+        if action not in ACTION_ORDER:
+            raise ValueError(f"Invalid action: {action}")
         with get_db_connection() as conn:
-            conn.execute("""
-                UPDATE bid_changes
-                SET status = 'cancelled', error = 'Superseded by a newer change'
-                WHERE product_id = ? AND campaign_id = ? AND status = 'pending'
-            """, (product_id, campaign_id))
+            BidChangeDatabase._cancel_pending(
+                conn, "product_id = ? AND ad_group_id = ?", (product_id, ad_group_id),
+                "Superseded by a newer change", keep_group=group_id,
+            )
             cursor = conn.execute("""
-                INSERT INTO bid_changes (campaign_id, ad_group_id, product_id, old_max_cpc, new_max_cpc,
-                                         reason, source, reverts_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (campaign_id, ad_group_id, product_id, old_max_cpc, new_max_cpc, reason, source, reverts_id))
+                INSERT INTO bid_changes (campaign_id, ad_group_id, product_id, action, old_max_cpc, new_max_cpc,
+                                         prior_state, group_id, reason, source, reverts_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (campaign_id, ad_group_id, product_id, action, old_max_cpc, new_max_cpc,
+                  json.dumps(prior_state) if prior_state is not None else None,
+                  group_id, reason, source, reverts_id))
             row = conn.execute("SELECT * FROM bid_changes WHERE id = ?", (cursor.lastrowid,)).fetchone()
-            return dict(row)
+            return _change_row(row)
+
+    @staticmethod
+    def _cancel_pending(conn, where: str, params: tuple, error: str, keep_group: Optional[str] = None) -> int:
+        """Cancel matching pending changes and every pending change linked to them."""
+        rows = conn.execute(f"SELECT id, group_id FROM bid_changes WHERE status = 'pending' AND {where}",
+                            params).fetchall()
+        ids = {r["id"] for r in rows}
+        groups = {r["group_id"] for r in rows if r["group_id"] and r["group_id"] != keep_group}
+        for g in groups:
+            ids.update(r["id"] for r in conn.execute(
+                "SELECT id FROM bid_changes WHERE status = 'pending' AND group_id = ?", (g,)))
+        for change_id in ids:
+            conn.execute("UPDATE bid_changes SET status = 'cancelled', error = ? WHERE id = ?", (error, change_id))
+        return len(ids)
 
     @staticmethod
     def get(change_id: int) -> Optional[dict]:
         with get_db_connection() as conn:
             row = conn.execute("SELECT * FROM bid_changes WHERE id = ?", (change_id,)).fetchone()
-            return dict(row) if row else None
+            return _change_row(row) if row else None
 
     @staticmethod
-    def list(status: Optional[str] = None, limit: int = 50) -> List[dict]:
+    def get_group(group_id: str) -> List[dict]:
         with get_db_connection() as conn:
-            if status:
-                rows = conn.execute(
-                    "SELECT * FROM bid_changes WHERE status = ? ORDER BY id DESC LIMIT ?", (status, limit)
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM bid_changes ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-            return [dict(r) for r in rows]
+            rows = conn.execute("SELECT * FROM bid_changes WHERE group_id = ? ORDER BY id", (group_id,)).fetchall()
+            return [_change_row(r) for r in rows]
+
+    @staticmethod
+    def list(status: Optional[str] = None, limit: int = 50, action: Optional[str] = None,
+             include_resolved: bool = True) -> List[dict]:
+        clauses, params = [], []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if action:
+            clauses.append("action = ?")
+            params.append(action)
+        if not include_resolved:
+            clauses.append("resolution IS NULL")
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with get_db_connection() as conn:
+            rows = conn.execute(f"SELECT * FROM bid_changes {where} ORDER BY id DESC LIMIT ?",
+                                (*params, limit)).fetchall()
+            return [_change_row(r) for r in rows]
 
     @staticmethod
     def pending() -> List[dict]:
+        """Pending changes in apply order: includes first, then bids, excludes, removals."""
         with get_db_connection() as conn:
-            rows = conn.execute("SELECT * FROM bid_changes WHERE status = 'pending' ORDER BY id").fetchall()
-            return [dict(r) for r in rows]
+            rows = conn.execute("SELECT * FROM bid_changes WHERE status = 'pending'").fetchall()
+        changes = [_change_row(r) for r in rows]
+        changes.sort(key=lambda c: (ACTION_ORDER.get(c["action"], 9), c["id"]))
+        return changes
 
     @staticmethod
-    def cancel(change_id: int) -> bool:
-        """Cancel a pending change. Returns False if it is not pending."""
+    def cancel(change_id: int) -> List[int]:
+        """Cancel a pending change and the rest of its linked group. Returns the cancelled IDs."""
         with get_db_connection() as conn:
-            cursor = conn.execute(
-                "UPDATE bid_changes SET status = 'cancelled' WHERE id = ? AND status = 'pending'", (change_id,)
-            )
-            return cursor.rowcount == 1
+            row = conn.execute("SELECT group_id FROM bid_changes WHERE id = ? AND status = 'pending'",
+                               (change_id,)).fetchone()
+            if not row:
+                return []
+            if row["group_id"]:
+                ids = [r["id"] for r in conn.execute(
+                    "SELECT id FROM bid_changes WHERE status = 'pending' AND group_id = ?", (row["group_id"],))]
+            else:
+                ids = [change_id]
+            for i in ids:
+                conn.execute("UPDATE bid_changes SET status = 'cancelled' WHERE id = ?", (i,))
+            return ids
 
     @staticmethod
     def record_result(change_id: int, status: str, applied_max_cpc: Optional[float] = None,
@@ -1722,12 +1845,156 @@ class BidChangeDatabase:
                 SET status = ?, error = ?, applied_at = CASE WHEN ? = 'applied' THEN CURRENT_TIMESTAMP END
                 WHERE id = ?
             """, (status, error, status, change_id))
+            if status == "applied":
+                # Older failures for the same target and kind no longer need attention
+                is_bid = row["action"] == "set_bid"
+                conn.execute(f"""
+                    UPDATE bid_changes
+                    SET resolution = 'superseded', resolution_note = ?, resolved_at = CURRENT_TIMESTAMP
+                    WHERE product_id = ? AND ad_group_id = ? AND id < ?
+                      AND status IN ('failed', 'conflict') AND resolution IS NULL
+                      AND action {"=" if is_bid else "!="} 'set_bid'
+                """, (f"Later change #{change_id} applied", row["product_id"], row["ad_group_id"], change_id))
+
         if status == "applied":
-            ProductDatabase.set_max_cpc(
-                row["product_id"], row["campaign_id"],
-                applied_max_cpc if applied_max_cpc is not None else row["new_max_cpc"],
-            )
+            action = row["action"]
+            bid = applied_max_cpc if applied_max_cpc is not None else row["new_max_cpc"]
+            if action == "set_bid":
+                ProductDatabase.set_max_cpc(row["product_id"], row["campaign_id"], bid)
+                MembershipDatabase.update_item(row["ad_group_id"], row["product_id"], row["campaign_id"],
+                                               "biddable", bid)
+            elif action == "include":
+                MembershipDatabase.update_item(row["ad_group_id"], row["product_id"], row["campaign_id"],
+                                               "biddable", bid)
+            elif action == "exclude":
+                MembershipDatabase.update_item(row["ad_group_id"], row["product_id"], row["campaign_id"],
+                                               "excluded", None)
+            elif action == "remove_node":
+                MembershipDatabase.remove_item(row["ad_group_id"], row["product_id"])
         return BidChangeDatabase.get(change_id)
+
+    @staticmethod
+    def resolve(change_ids: Optional[List[int]], statuses: List[str], older_than_days: Optional[int],
+                resolution: str, note: Optional[str]) -> List[int]:
+        """Mark failed/conflict changes as resolved or superseded. Returns the affected IDs."""
+        if resolution not in BidChangeDatabase.RESOLUTIONS:
+            raise ValueError(f"resolution must be one of {BidChangeDatabase.RESOLUTIONS}")
+        statuses = [s for s in statuses if s in ("failed", "conflict")] or ["failed"]
+        clauses = [f"status IN ({','.join('?' * len(statuses))})", "resolution IS NULL"]
+        params: list = list(statuses)
+        if change_ids:
+            clauses.append(f"id IN ({','.join('?' * len(change_ids))})")
+            params.extend(change_ids)
+        if older_than_days is not None:
+            clauses.append("created_at <= datetime('now', ?)")
+            params.append(f"-{int(older_than_days)} days")
+        where = " AND ".join(clauses)
+        with get_db_connection() as conn:
+            ids = [r["id"] for r in conn.execute(f"SELECT id FROM bid_changes WHERE {where}", params)]
+            for i in ids:
+                conn.execute("""
+                    UPDATE bid_changes SET resolution = ?, resolution_note = ?, resolved_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                """, (resolution, note, i))
+        return ids
+
+
+class MembershipDatabase:
+    """
+    What Google Ads currently has: Shopping ad groups and the item-ID product
+    groups in each (biddable or excluded). Replaced by every script snapshot.
+    """
+
+    @staticmethod
+    def replace_snapshot(ad_groups: List[dict], items: List[dict]) -> dict:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        campaign_of = {str(a["ad_group_id"]): str(a["campaign_id"]) for a in ad_groups}
+        with get_db_connection() as conn:
+            conn.execute("DELETE FROM shopping_ad_groups")
+            conn.execute("DELETE FROM campaign_membership")
+            for a in ad_groups:
+                conn.execute("""
+                    INSERT OR REPLACE INTO shopping_ad_groups (ad_group_id, ad_group_name, ad_group_status,
+                        campaign_id, campaign_name, campaign_status, snapshot_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (str(a["ad_group_id"]), a.get("ad_group_name"), a.get("ad_group_status"),
+                      str(a["campaign_id"]), a.get("campaign_name"), a.get("campaign_status"), now))
+            stored = 0
+            for item in items:
+                ad_group_id = str(item["ad_group_id"])
+                if ad_group_id not in campaign_of:
+                    continue
+                conn.execute("""
+                    INSERT OR REPLACE INTO campaign_membership (ad_group_id, product_id, campaign_id, state,
+                        max_cpc, snapshot_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (ad_group_id, str(item["product_id"]).lower(), campaign_of[ad_group_id], item["state"],
+                      item.get("max_cpc") if item["state"] == "biddable" else None, now))
+                stored += 1
+        return {"ad_groups": len(ad_groups), "items": stored, "snapshot_at": now}
+
+    @staticmethod
+    def snapshot_at() -> Optional[str]:
+        with get_db_connection() as conn:
+            row = conn.execute("SELECT MAX(snapshot_at) FROM shopping_ad_groups").fetchone()
+            return row[0] if row else None
+
+    @staticmethod
+    def ad_groups(campaign_id: Optional[str] = None) -> List[dict]:
+        with get_db_connection() as conn:
+            if campaign_id:
+                rows = conn.execute("SELECT * FROM shopping_ad_groups WHERE campaign_id = ? ORDER BY ad_group_id",
+                                    (campaign_id,)).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM shopping_ad_groups ORDER BY campaign_name, ad_group_id").fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def get_ad_group(ad_group_id: str) -> Optional[dict]:
+        with get_db_connection() as conn:
+            row = conn.execute("SELECT * FROM shopping_ad_groups WHERE ad_group_id = ?", (ad_group_id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def get_item(ad_group_id: str, product_id: str) -> Optional[dict]:
+        with get_db_connection() as conn:
+            row = conn.execute("SELECT * FROM campaign_membership WHERE ad_group_id = ? AND product_id = ?",
+                               (ad_group_id, product_id.lower())).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def items(campaign_id: Optional[str] = None, product_id: Optional[str] = None) -> List[dict]:
+        clauses, params = [], []
+        if campaign_id:
+            clauses.append("m.campaign_id = ?")
+            params.append(campaign_id)
+        if product_id:
+            clauses.append("m.product_id = ?")
+            params.append(product_id.lower())
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with get_db_connection() as conn:
+            rows = conn.execute(f"""
+                SELECT m.*, g.campaign_name, g.campaign_status, g.ad_group_status
+                FROM campaign_membership m LEFT JOIN shopping_ad_groups g ON g.ad_group_id = m.ad_group_id
+                {where} ORDER BY g.campaign_name, m.product_id
+            """, params).fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def update_item(ad_group_id: str, product_id: str, campaign_id: str, state: str, max_cpc: Optional[float]):
+        with get_db_connection() as conn:
+            conn.execute("""
+                INSERT INTO campaign_membership (ad_group_id, product_id, campaign_id, state, max_cpc, snapshot_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ad_group_id, product_id) DO UPDATE SET state = excluded.state, max_cpc = excluded.max_cpc
+            """, (ad_group_id, product_id.lower(), campaign_id, state, max_cpc,
+                  datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")))
+
+    @staticmethod
+    def remove_item(ad_group_id: str, product_id: str):
+        with get_db_connection() as conn:
+            conn.execute("DELETE FROM campaign_membership WHERE ad_group_id = ? AND product_id = ?",
+                         (ad_group_id, product_id.lower()))
 
 
 # Initialize database on module import

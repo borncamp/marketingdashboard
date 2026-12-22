@@ -47,6 +47,9 @@ const API_BASE_URL = 'https://marketing.brianborncamp.com';
 // Optional: Set an API key for basic authentication
 const API_KEY = '';  // REQUIRED: paste SYNC_API_KEY from the server's .env
 
+// true = only log planned bid/membership changes; nothing is written or reported
+const DRY_RUN = false;
+
 // ====================================
 // Runtime config (fetched from server)
 let CONFIG = null;
@@ -110,12 +113,17 @@ function main() {
     // Fetch configuration from server
     fetchConfig();
 
-    // Apply max CPC changes queued from Claude before pulling fresh data,
-    // so this run's product push already reports the new bids.
+    // Apply bid and campaign membership changes queued from Claude, then
+    // report current membership, before pulling fresh stats.
     try {
-      applyBidChanges();
-    } catch (bidError) {
-      Logger.log('✗ Bid changes skipped - ' + bidError.message);
+      applyCatalogChanges();
+    } catch (changeError) {
+      Logger.log('✗ Catalog changes skipped - ' + changeError.message);
+    }
+    try {
+      pushMembershipSnapshot();
+    } catch (snapshotError) {
+      Logger.log('✗ Membership snapshot skipped - ' + snapshotError.message);
     }
 
     // Fetch campaign data
@@ -663,11 +671,7 @@ function pushProductDataToAPI(data) {
 }
 
 
-/**
- * Test function to preview data without pushing to API
- * Run this from "Preview" to see what data would be sent
- */
-// ========== MAX CPC CHANGES ==========
+// ========== CATALOG CHANGES (bids + campaign membership) ==========
 
 function microsToUsd(micros) {
   if (micros === null || micros === undefined || micros === '') return null;
@@ -692,109 +696,282 @@ function apiRequest(method, path, body) {
   return JSON.parse(response.getContentText());
 }
 
+function iteratorToArray(it) {
+  const out = [];
+  while (it.hasNext()) out.push(it.next());
+  return out;
+}
+
+function isItemNode(pg) {
+  return String(pg.getDimension()).toUpperCase() === 'ITEM_ID';
+}
+
 /**
- * Fetch max CPC changes queued on the server (via the Claude connector),
- * apply them to product groups, and report the results back.
+ * Load an ad group's product group tree and find the one node whose children
+ * are item-ID product groups. New items are only ever added next to existing
+ * item-ID siblings; an ad group that isn't already split by item ID is left alone.
+ */
+function loadItemTree(adGroupId) {
+  const adGroups = AdsApp.shoppingAdGroups().withIds([Number(adGroupId)]).get();
+  if (!adGroups.hasNext()) {
+    return { error: 'ad group not found' };
+  }
+  const root = adGroups.next().rootProductGroup();
+  const parents = [];
+  const queue = [root];
+  while (queue.length > 0) {
+    const node = queue.shift();
+    const kids = iteratorToArray(node.children().get());
+    if (kids.some(isItemNode)) {
+      parents.push({ node: node, kids: kids });
+    }
+    kids.forEach(function (k) {
+      if (!isItemNode(k)) queue.push(k);
+    });
+  }
+  if (parents.length === 0) {
+    return { error: 'ad group is not subdivided by item ID; set that up once in Google Ads' };
+  }
+  if (parents.length > 1) {
+    return { error: 'unsupported tree: item IDs are split under ' + parents.length + ' different product groups' };
+  }
+  const items = {};
+  parents[0].kids.forEach(function (k) {
+    if (isItemNode(k) && !k.isOtherCase() && k.getValue()) {
+      items[String(k.getValue()).toLowerCase()] = k;
+    }
+  });
+  return { parent: parents[0].node, items: items };
+}
+
+/**
+ * Fetch queued changes (bids, includes, excludes, removals), apply them to the
+ * product group trees, and report results.
  *
  * Safety:
- * - Re-checks the server's bid limits before writing.
- * - Skips (status "conflict") any product whose live bid no longer matches the
- *   bid the change was based on, e.g. because it was edited in the Google Ads UI.
- * - In Preview mode nothing is written or reported.
+ * - Only the target item's own product group is touched; "Everything else" and
+ *   sibling items are never re-bid or excluded.
+ * - The server sends includes first. If the include of a linked move fails, the
+ *   matching exclude is skipped, so the product is never dark.
+ * - Bids are re-checked against the server's limits. A bid change whose live bid
+ *   no longer matches the queued one is reported as a conflict.
+ * - In DRY_RUN or Preview mode the planned operations are only logged.
  */
-function applyBidChanges() {
-  const pending = apiRequest('get', '/api/bid-changes/pending');
+function applyCatalogChanges() {
+  const pending = apiRequest('get', '/api/bid-changes/pending?all_actions=true');
   const changes = pending.changes || [];
   const limits = pending.limits || {};
   if (changes.length === 0) {
-    Logger.log('No queued bid changes.');
+    Logger.log('No queued catalog changes.');
     return;
   }
 
-  const isPreview = AdsApp.getExecutionInfo().isPreview();
-  Logger.log('Applying ' + changes.length + ' queued bid change(s)' + (isPreview ? ' [PREVIEW - no writes]' : ''));
+  const noWrite = DRY_RUN || AdsApp.getExecutionInfo().isPreview();
+  Logger.log('Processing ' + changes.length + ' queued change(s)' + (noWrite ? ' [DRY RUN - no writes]' : ''));
 
-  const byAdGroup = {};
-  changes.forEach(function (c) {
-    (byAdGroup[c.ad_group_id] = byAdGroup[c.ad_group_id] || []).push(c);
-  });
-
+  const trees = {};
+  const blockedGroups = {};
   const results = [];
-  const handled = {};
 
-  function report(change, status, appliedMaxCpc, error) {
-    handled[change.id] = true;
-    results.push({ id: change.id, status: status, applied_max_cpc: appliedMaxCpc, error: error || null });
-    Logger.log('  #' + change.id + ' ' + change.product_id + ': ' + status +
-      (appliedMaxCpc !== null && appliedMaxCpc !== undefined ? ' $' + appliedMaxCpc.toFixed(2) : '') +
-      (error ? ' - ' + error : ''));
+  function tree(adGroupId) {
+    if (!trees[adGroupId]) trees[adGroupId] = loadItemTree(adGroupId);
+    return trees[adGroupId];
   }
 
-  function limitError(change) {
-    const bid = change.new_max_cpc;
+  function limitError(bid, oldBid) {
     if (typeof bid !== 'number' || isNaN(bid)) return 'invalid bid';
     if (limits.min_bid !== undefined && bid < limits.min_bid) return 'below min bid';
     if (limits.max_bid !== undefined && bid > limits.max_bid) return 'above max bid';
-    if (limits.max_change_pct !== undefined && limits.max_change_pct !== null && change.old_max_cpc > 0) {
-      const pct = Math.abs(bid - change.old_max_cpc) / change.old_max_cpc * 100;
+    if (limits.max_change_pct !== undefined && limits.max_change_pct !== null && oldBid > 0) {
+      const pct = Math.abs(bid - oldBid) / oldBid * 100;
       if (pct > limits.max_change_pct + 1e-9) return 'change exceeds ' + limits.max_change_pct + '%';
     }
     return null;
   }
 
-  Object.keys(byAdGroup).forEach(function (adGroupId) {
-    const wanted = {};
-    byAdGroup[adGroupId].forEach(function (c) {
-      wanted[String(c.product_id).toLowerCase()] = c;
-    });
+  function ok(note, bid) { return { status: 'applied', applied_max_cpc: bid, note: note }; }
+  function fail(error) { return { status: 'failed', error: error }; }
 
-    const adGroups = AdsApp.shoppingAdGroups().withIds([Number(adGroupId)]).get();
-    if (!adGroups.hasNext()) {
-      byAdGroup[adGroupId].forEach(function (c) { report(c, 'failed', null, 'ad group not found'); });
-      return;
+  function applyOne(c) {
+    const action = c.action || 'set_bid';
+    const id = String(c.product_id).toLowerCase();
+
+    if (c.group_id && blockedGroups[c.group_id] && (action === 'exclude' || action === 'remove_node')) {
+      return fail('linked include did not apply');
     }
 
-    const productGroups = adGroups.next().productGroups().get();
-    while (productGroups.hasNext()) {
-      const pg = productGroups.next();
-      if (pg.isExcluded() || pg.isOtherCase()) continue;
-      if (String(pg.getDimension()).toUpperCase() !== 'ITEM_ID') continue;
+    const t = tree(c.ad_group_id);
+    if (t.error) return fail(t.error);
+    const pg = t.items[id];
 
-      const change = wanted[String(pg.getValue()).toLowerCase()];
-      if (!change || handled[change.id]) continue;
-
-      const err = limitError(change);
-      if (err) {
-        report(change, 'failed', null, err);
-        continue;
-      }
-
+    if (action === 'set_bid') {
+      if (!pg) return fail('product group not found in ad group');
+      if (pg.isExcluded()) return fail('product is excluded in this ad group');
+      const err = limitError(c.new_max_cpc, c.old_max_cpc);
+      if (err) return fail(err);
       const live = pg.getMaxCpc();
-      if (change.old_max_cpc !== null && Math.abs(live - change.old_max_cpc) > 0.011) {
-        report(change, 'conflict', live, 'live bid $' + live.toFixed(2) + ' != expected $' + change.old_max_cpc.toFixed(2));
-        continue;
+      if (c.old_max_cpc !== null && c.old_max_cpc !== undefined && live !== null &&
+          Math.abs(live - c.old_max_cpc) > 0.011) {
+        return { status: 'conflict', applied_max_cpc: live,
+                 error: 'live bid $' + live.toFixed(2) + ' != expected $' + c.old_max_cpc.toFixed(2) };
       }
-
-      if (!isPreview) {
-        pg.setMaxCpc(change.new_max_cpc);
-      }
-      report(change, 'applied', change.new_max_cpc);
+      if (!noWrite) pg.setMaxCpc(c.new_max_cpc);
+      return ok('would set bid', c.new_max_cpc);
     }
 
-    byAdGroup[adGroupId].forEach(function (c) {
-      if (!handled[c.id]) report(c, 'failed', null, 'product group not found in ad group');
-    });
+    if (action === 'include') {
+      const err = limitError(c.new_max_cpc, null);
+      if (err) return fail(err);
+      if (pg) {
+        if (pg.isExcluded()) {
+          if (!noWrite) {
+            pg.include();
+            pg.setMaxCpc(c.new_max_cpc);
+          }
+          return ok('would re-include', c.new_max_cpc);
+        }
+        if (!noWrite) pg.setMaxCpc(c.new_max_cpc);
+        return ok('already included; would set bid', c.new_max_cpc);
+      }
+      if (noWrite) return ok('would create item product group', c.new_max_cpc);
+      const op = t.parent.newChild().itemIdBuilder().withValue(id).withBid(c.new_max_cpc).build();
+      if (!op.isSuccessful()) return fail('create failed: ' + op.getErrors().join('; '));
+      t.items[id] = op.getResult();
+      return ok('created item product group', c.new_max_cpc);
+    }
+
+    if (action === 'exclude') {
+      if (pg) {
+        if (pg.isExcluded()) return ok('already excluded', null);
+        if (!noWrite) pg.exclude();
+        return ok('would exclude', null);
+      }
+      if (noWrite) return ok('would create excluded item product group', null);
+      // Carve the item out of "Everything else", then exclude it
+      const op = t.parent.newChild().itemIdBuilder().withValue(id).build();
+      if (!op.isSuccessful()) return fail('create failed: ' + op.getErrors().join('; '));
+      const created = op.getResult();
+      created.exclude();
+      if (!created.isExcluded()) {
+        created.remove();
+        return fail('created the item product group but could not exclude it; removed it again');
+      }
+      t.items[id] = created;
+      return ok('created excluded item product group', null);
+    }
+
+    if (action === 'remove_node') {
+      if (!pg) return ok('already absent', null);
+      if (!noWrite) {
+        pg.remove();
+        delete t.items[id];
+      }
+      return ok('would remove item product group', null);
+    }
+
+    return fail('unknown action ' + action);
+  }
+
+  changes.forEach(function (c) {
+    let r;
+    try {
+      r = applyOne(c);
+    } catch (e) {
+      r = fail('exception: ' + e.message);
+    }
+    if (c.group_id && c.action === 'include' && r.status !== 'applied') {
+      blockedGroups[c.group_id] = true;
+    }
+    results.push({ id: c.id, status: r.status, applied_max_cpc: r.applied_max_cpc === undefined ? null : r.applied_max_cpc,
+                   error: r.error || null });
+    Logger.log('  #' + c.id + ' ' + (c.action || 'set_bid') + ' ' + c.product_id + ' in ad group ' + c.ad_group_id +
+      ': ' + (noWrite && r.status === 'applied' ? 'PLAN ' + r.note : r.status) +
+      (r.applied_max_cpc !== null && r.applied_max_cpc !== undefined ? ' $' + r.applied_max_cpc.toFixed(2) : '') +
+      (r.error ? ' - ' + r.error : ''));
   });
 
-  if (isPreview) {
-    Logger.log('Preview mode: results not sent to the server.');
+  if (noWrite) {
+    Logger.log('Dry run: nothing written, results not sent to the server.');
     return;
   }
   const res = apiRequest('post', '/api/bid-changes/results', { results: results });
-  Logger.log('✓ Reported ' + res.recorded + ' bid change result(s)');
+  Logger.log('✓ Reported ' + res.recorded + ' change result(s)');
+}
+
+/**
+ * Report every Shopping ad group and its item-ID product groups (biddable or
+ * excluded), including paused campaigns, so the server knows current membership.
+ */
+function pushMembershipSnapshot() {
+  const adGroupQuery = `
+    SELECT campaign.id, campaign.name, campaign.status, ad_group.id, ad_group.name, ad_group.status
+    FROM ad_group
+    WHERE campaign.advertising_channel_type = 'SHOPPING'
+      AND campaign.status != 'REMOVED'
+      AND ad_group.status != 'REMOVED'
+  `;
+  const adGroups = [];
+  const agRows = AdsApp.report(adGroupQuery).rows();
+  while (agRows.hasNext()) {
+    const row = agRows.next();
+    adGroups.push({
+      campaign_id: String(row['campaign.id']),
+      campaign_name: row['campaign.name'],
+      campaign_status: row['campaign.status'],
+      ad_group_id: String(row['ad_group.id']),
+      ad_group_name: row['ad_group.name'],
+      ad_group_status: row['ad_group.status']
+    });
+  }
+
+  const itemQuery = `
+    SELECT
+      ad_group.id,
+      ad_group_criterion.listing_group.case_value.product_item_id.value,
+      ad_group_criterion.negative,
+      ad_group_criterion.status,
+      ad_group_criterion.cpc_bid_micros,
+      ad_group_criterion.effective_cpc_bid_micros
+    FROM ad_group_criterion
+    WHERE campaign.advertising_channel_type = 'SHOPPING'
+      AND campaign.status != 'REMOVED'
+      AND ad_group.status != 'REMOVED'
+      AND ad_group_criterion.type = 'LISTING_GROUP'
+      AND ad_group_criterion.listing_group.type = 'UNIT'
+      AND ad_group_criterion.status != 'REMOVED'
+  `;
+  const items = [];
+  const itemRows = AdsApp.report(itemQuery).rows();
+  while (itemRows.hasNext()) {
+    const row = itemRows.next();
+    const itemId = row['ad_group_criterion.listing_group.case_value.product_item_id.value'];
+    if (!itemId || String(itemId).trim() === '') continue;  // "Everything else" or other dimensions
+    const negative = String(row['ad_group_criterion.negative']).toLowerCase() === 'true';
+    const enabled = String(row['ad_group_criterion.status']).toUpperCase() === 'ENABLED';
+    const biddable = !negative && enabled;
+    items.push({
+      ad_group_id: String(row['ad_group.id']),
+      product_id: String(itemId).toLowerCase(),
+      state: biddable ? 'biddable' : 'excluded',
+      max_cpc: biddable ? microsToUsd(row['ad_group_criterion.effective_cpc_bid_micros'] ||
+                                      row['ad_group_criterion.cpc_bid_micros']) : null
+    });
+  }
+
+  Logger.log('Membership snapshot: ' + adGroups.length + ' ad group(s), ' + items.length + ' item product group(s)');
+  if (adGroups.length === 0) {
+    Logger.log('No Shopping ad groups found; snapshot not sent.');
+    return;
+  }
+  const res = apiRequest('post', '/api/membership/snapshot', { ad_groups: adGroups, items: items });
+  Logger.log('✓ Membership snapshot stored (' + res.items + ' items)');
 }
 
 
+/**
+ * Test function to preview data without pushing to API
+ * Run this from "Preview" to see what data would be sent
+ */
 function testPreview() {
   Logger.log('========================================');
   Logger.log('TEST PREVIEW MODE');

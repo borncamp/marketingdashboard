@@ -8,7 +8,7 @@ script before it writes to Google Ads.
 from typing import List, Optional
 
 from app.config import settings
-from app.database import BidChangeDatabase, ProductDatabase
+from app.database import BidChangeDatabase, MembershipDatabase, ProductDatabase
 
 
 def limits() -> dict:
@@ -25,21 +25,48 @@ def limits() -> dict:
     return result
 
 
-def validate_change(product: Optional[dict], new_max_cpc: float) -> Optional[str]:
-    """Return a reason the change is not allowed, or None if it is."""
-    if product is None:
-        return "Unknown product/campaign. Use list_products to find valid IDs."
-    if not product.get("ad_group_id"):
-        return "No ad group known for this product yet; wait for the next Google Ads sync."
-    current = product.get("max_cpc")
+def bid_limit_error(bid: Optional[float]) -> Optional[str]:
+    """Return why a bid is outside the absolute limits, or None."""
+    if bid is None or bid != bid:  # None or NaN
+        return "A bid is required."
+    if bid < settings.bid_min:
+        return f"Below the minimum bid of ${settings.bid_min:.2f}."
+    if bid > settings.bid_max:
+        return f"Above the maximum bid of ${settings.bid_max:.2f}."
+    return None
+
+
+def find_membership(product_id: str, campaign_id: str) -> tuple:
+    """
+    Locate a product in a campaign as Google Ads currently has it.
+    Returns (item or None, ad_group or None, error or None).
+    """
+    if not MembershipDatabase.snapshot_at():
+        return None, None, ("Campaign membership has not been synced yet. Run the updated Google Ads "
+                            "script once so it reports which products are in which ad group.")
+    ad_groups = MembershipDatabase.ad_groups(campaign_id)
+    if not ad_groups:
+        return None, None, "Unknown campaign. Use list_campaigns to find valid IDs."
+    for ag in ad_groups:
+        item = MembershipDatabase.get_item(ag["ad_group_id"], product_id)
+        if item:
+            return item, ag, None
+    return None, (ad_groups[0] if len(ad_groups) == 1 else None), None
+
+
+def validate_change(item: Optional[dict], new_max_cpc: float) -> Optional[str]:
+    """Return a reason a bid change is not allowed for this membership item, or None."""
+    if item is None:
+        return ("Product is not currently in this campaign's ad group (past stats don't count). "
+                "Use include_product to add it.")
+    if item["state"] != "biddable":
+        return "Product is excluded in this ad group. Use include_product to re-include it with a bid."
+    current = item.get("max_cpc")
     if current is not None and current <= 0:
         current = None  # no bid set yet (e.g. a new product)
-    if new_max_cpc is None or new_max_cpc != new_max_cpc:  # None or NaN
-        return "new_max_cpc is required."
-    if new_max_cpc < settings.bid_min:
-        return f"Below the minimum bid of ${settings.bid_min:.2f}."
-    if new_max_cpc > settings.bid_max:
-        return f"Above the maximum bid of ${settings.bid_max:.2f}."
+    error = bid_limit_error(new_max_cpc)
+    if error:
+        return error
     if current is None:
         return None  # first bid for this product: only min/max apply
     max_pct = settings.bid_max_change_pct
@@ -68,7 +95,7 @@ def queue_changes(changes: List[dict], source: str = "claude") -> dict:
 
     accepted, rejected = [], []
     for change in changes:
-        product_id = str(change.get("product_id", "")).strip()
+        product_id = str(change.get("product_id", "")).strip().lower()
         campaign_id = str(change.get("campaign_id", "")).strip()
         try:
             new_max_cpc = round(float(change.get("new_max_cpc")), 2)
@@ -76,22 +103,25 @@ def queue_changes(changes: List[dict], source: str = "claude") -> dict:
             rejected.append({"change": change, "error": "new_max_cpc must be a number."})
             continue
 
-        product = ProductDatabase.get_product(product_id, campaign_id)
-        error = validate_change(product, new_max_cpc)
+        item, _ad_group, error = find_membership(product_id, campaign_id)
+        error = error or validate_change(item, new_max_cpc)
         if error:
             rejected.append({"change": change, "error": error})
             continue
 
         row = BidChangeDatabase.create(
             campaign_id=campaign_id,
-            ad_group_id=product["ad_group_id"],
-            product_id=product_id,
-            old_max_cpc=product["max_cpc"],
+            ad_group_id=item["ad_group_id"],
+            product_id=item["product_id"],
+            old_max_cpc=item["max_cpc"],
             new_max_cpc=new_max_cpc,
             reason=change.get("reason"),
             source=source,
             reverts_id=change.get("reverts_id"),
+            prior_state={"node": "biddable", "bid": item["max_cpc"]},
+            group_id=change.get("group_id"),
         )
+        product = ProductDatabase.get_product(product_id, campaign_id) or {}
         accepted.append({**row, "product_title": product.get("product_title")})
 
     return {"accepted": accepted, "rejected": rejected}

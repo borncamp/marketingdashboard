@@ -5,7 +5,7 @@ import pytest
 
 from app import bidding
 from app.config import settings
-from app.database import BidChangeDatabase, ProductDatabase
+from app.database import BidChangeDatabase, MembershipDatabase, ProductDatabase
 
 API_KEY = "test-sync-key"
 MCP_TOKEN = "test-mcp-token"
@@ -16,9 +16,19 @@ MCP_HEADERS = {
 }
 
 
+def snapshot(items, ad_groups=(("c1", "ag1"),)):
+    """Store a membership snapshot. items: (ad_group_id, product_id, state, max_cpc)."""
+    MembershipDatabase.replace_snapshot(
+        [{"campaign_id": c, "campaign_name": f"camp-{c}", "campaign_status": "ENABLED",
+          "ad_group_id": ag, "ad_group_status": "ENABLED"} for c, ag in ad_groups],
+        [{"ad_group_id": ag, "product_id": pid, "state": st, "max_cpc": bid} for ag, pid, st, bid in items],
+    )
+
+
 @pytest.fixture
 def product(test_db):
     ProductDatabase.upsert_product("sku-1", "72 Cell Tray", "c1", "Shopping", "ag1", max_cpc=0.50)
+    snapshot([("ag1", "sku-1", "biddable", 0.50)])
     return ProductDatabase.get_product("sku-1", "c1")
 
 
@@ -66,31 +76,44 @@ class TestValidation:
         assert change["ad_group_id"] == "ag1"
         assert change["status"] == "pending"
 
-    def test_unknown_product(self, product):
-        assert "Unknown" in queue_one(0.55, product_id="nope")["rejected"][0]["error"]
+    def test_not_in_ad_group(self, product):
+        assert "not currently in" in queue_one(0.55, product_id="nope")["rejected"][0]["error"]
+
+    def test_unknown_campaign(self, product):
+        assert "Unknown campaign" in queue_one(0.55, campaign_id="c9")["rejected"][0]["error"]
+
+    def test_past_stats_do_not_count_as_membership(self, product):
+        # Stats exist (shopping_products) but the ad group has no product group for it
+        ProductDatabase.upsert_product("sku-old", "Removed Tree", "c1", "Shopping", "ag1", max_cpc=0.30)
+        assert "not currently in" in queue_one(0.40, product_id="sku-old")["rejected"][0]["error"]
+
+    def test_excluded_product_rejected(self, test_db):
+        snapshot([("ag1", "sku-x", "excluded", None)])
+        assert "excluded" in queue_one(0.40, product_id="sku-x")["rejected"][0]["error"]
+
+    def test_requires_snapshot(self, test_db):
+        assert "not been synced" in queue_one(0.40)["rejected"][0]["error"]
+
+    def test_product_id_case_insensitive(self, product):
+        assert queue_one(0.60, product_id="SKU-1")["rejected"] == []
 
     @pytest.mark.parametrize("current", [None, 0.0])
     def test_first_bid_for_product_without_bid(self, test_db, current, monkeypatch):
         monkeypatch.setattr(settings, "bid_max_change_pct", 50.0)  # cap doesn't apply without a current bid
-        ProductDatabase.upsert_product("sku-2", "New Shrub", "c1", "Shopping", "ag1", max_cpc=current)
+        snapshot([("ag1", "sku-2", "biddable", current)])
         result = queue_one(0.06, product_id="sku-2")
         assert result["rejected"] == []
         assert result["accepted"][0]["new_max_cpc"] == 0.06
 
     def test_first_bid_still_bounded(self, test_db):
-        ProductDatabase.upsert_product("sku-2", "New Shrub", "c1", "Shopping", "ag1")
+        snapshot([("ag1", "sku-2", "biddable", None)])
         assert "maximum" in queue_one(6.00, product_id="sku-2")["rejected"][0]["error"]
-
-    def test_requires_ad_group(self, test_db):
-        ProductDatabase.upsert_product("sku-3", "Orphan", "c1", "Shopping", None)
-        assert "ad group" in queue_one(0.06, product_id="sku-3")["rejected"][0]["error"]
 
     def test_non_numeric(self, product):
         assert "number" in queue_one("lots")["rejected"][0]["error"]
 
     def test_no_batch_limit_by_default(self, test_db):
-        for i in range(150):
-            ProductDatabase.upsert_product(f"p{i}", f"Plant {i}", "c1", "Shopping", "ag1")
+        snapshot([("ag1", f"p{i}", "biddable", 0.30) for i in range(150)])
         changes = [{"product_id": f"p{i}", "campaign_id": "c1", "new_max_cpc": 0.06} for i in range(150)]
         result = bidding.queue_changes(changes)
         assert len(result["accepted"]) == 150 and result["rejected"] == []
@@ -226,14 +249,14 @@ class TestMCPConnector:
         BidChangeDatabase.record_result(change_id, "applied", 0.65)
 
         revert = call_tool(client, "revert_bid_change", {"change_id": change_id})
-        assert revert["accepted"][0]["new_max_cpc"] == 0.50
-        assert revert["accepted"][0]["source"] == "revert"
-        assert revert["accepted"][0]["reverts_id"] == change_id
+        assert revert["changes"][0]["new_max_cpc"] == 0.50
+        assert revert["changes"][0]["source"] == "revert"
+        assert revert["changes"][0]["reverts_id"] == change_id
 
     def test_cancel_via_tool(self, client, product, monkeypatch):
         monkeypatch.setattr(settings, "mcp_connector_token", MCP_TOKEN)
         change_id = queue_one(0.60)["accepted"][0]["id"]
-        assert call_tool(client, "cancel_bid_change", {"change_id": change_id}) == {"cancelled": change_id}
+        assert call_tool(client, "cancel_bid_change", {"change_id": change_id}) == {"cancelled": [change_id]}
         assert "error" in call_tool(client, "cancel_bid_change", {"change_id": change_id})
 
 
